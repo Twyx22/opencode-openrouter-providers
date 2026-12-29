@@ -24,6 +24,7 @@
     "auto.ts",
     "core.ts",
     "cli.ts",
+    "savings.ts",
     "bin",
     "scripts",
     "examples",

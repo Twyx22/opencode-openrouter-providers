@@ -18,6 +18,7 @@ import {
   type SelectionInput,
   type SortKey,
 } from "./core"
+import { computeSavings, formatSavingsFr, type SavingsBaseline } from "./savings"
 
 const NAMESPACE = "openrouter"
 const OPENROUTER_INTEGRATION_ID = "openrouter"
@@ -144,11 +145,17 @@ const AUTO_INPUT = {
       description:
         'Optional quantization restriction for auto-cheapest selection, for example ["fp8"]. Omit (or pass []) to allow any quantization and pick the absolute cheapest endpoint.',
     },
+    excludeServiceTiers: {
+      type: "array",
+      items: { type: "string" },
+      description:
+        'Optional service tiers to exclude from auto selection, for example ["flex"] or ["standard", "flex"]. "standard" matches non-tier endpoints; "flex", "priority" and "ultrafast" match tier endpoints. Omitted or [] clears the restriction.',
+    },
     strategy: {
       type: "string",
       enum: ["balanced", "price", "speed"],
       description:
-        'Auto selection strategy. "balanced" (default): lowest adjusted price after uptime and throughput weighting; "price": lowest raw price among endpoints meeting uptime/throughput thresholds; "speed": fastest endpoint meeting criteria.',
+        'Auto selection strategy. "balanced" (default): lowest adjusted weighted price after uptime and throughput weighting; "price": lowest weighted price among endpoints meeting uptime/throughput thresholds; "speed": fastest endpoint meeting criteria.',
     },
     minUptime: {
       type: "number",
@@ -161,6 +168,38 @@ const AUTO_INPUT = {
       minimum: 0,
       description: "Minimum median output throughput in tokens/second when known. Defaults to 30.",
     },
+    cacheHitRate: {
+      type: "number",
+      minimum: 0,
+      maximum: 100,
+      description:
+        "Assumed share of input tokens served from prompt cache, in percent. Weighted price = (1 - outputShare) x [(1 - cacheHitRate) x prompt + cacheHitRate x cacheRead] + outputShare x completion. Defaults to 90.",
+    },
+    outputShare: {
+      type: "number",
+      minimum: 0,
+      maximum: 100,
+      description: "Assumed share of all billed tokens that are completion tokens (reasoning included), in percent. Defaults to 5.",
+    },
+  },
+  additionalProperties: false,
+} as const
+
+const SAVINGS_INPUT = {
+  type: "object",
+  properties: {
+    model: MODEL_PROP,
+    days: {
+      type: "integer",
+      minimum: 0,
+      description: "Only include OpenCode requests from the last N days. Defaults to 30; 0 means all history.",
+    },
+    baseline: {
+      type: "string",
+      enum: ["list", "average", "max"],
+      description:
+        'Reference price: "list" (default) = OpenRouter model catalog price without provider optimization; "average" = mean of healthy priced endpoints; "max" = most expensive healthy priced endpoint.',
+    },
   },
   additionalProperties: false,
 } as const
@@ -171,6 +210,22 @@ function parseAutoQuantizations(value: unknown): string[] | null {
     throw new Error("quantizations must be an array of strings.")
   }
   const cleaned = [...new Set(value.map((item) => (item as string).trim().toLowerCase()).filter(Boolean))]
+  return cleaned.length > 0 ? cleaned : null
+}
+
+function parseAutoServiceTiers(value: unknown): string[] | null {
+  if (value === undefined) return null
+  if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) {
+    throw new Error("excludeServiceTiers must be an array of strings.")
+  }
+  const cleaned = [
+    ...new Set(
+      value
+        .map((item) => (item as string).trim().toLowerCase())
+        .filter(Boolean)
+        .map((item) => (item === "default" || item === "none" ? "standard" : item)),
+    ),
+  ]
   return cleaned.length > 0 ? cleaned : null
 }
 
@@ -271,7 +326,7 @@ export default Plugin.define({
       editor.namespace({
         name: NAMESPACE,
         description:
-          "Inspect OpenRouter model endpoints (providers, quantization, pricing, uptime, throughput, latency) and configure OpenRouter provider routing in OpenCode. Auto-cheapest mode is permanently enabled by default: every request of every OpenRouter model is routed to the best endpoint scored on price, uptime and tokens/s.",
+          "Inspect OpenRouter model endpoints (providers, quantization, pricing, uptime, throughput, latency) and configure OpenRouter provider routing in OpenCode. Auto-cheapest mode is permanently enabled by default: every request of every OpenRouter model is routed to the best endpoint scored on cache-aware weighted price (prompt + prompt-cache read + completion), uptime and tokens/s, according to saved preferences.",
       })
 
       editor.add({
@@ -383,7 +438,7 @@ export default Plugin.define({
       editor.add({
         name: "auto",
         description:
-          'Enable permanent auto-cheapest mode and immediately apply the best OpenRouter endpoint to the selected/default model. Selection accounts for live prompt + completion pricing, provider uptime, and output throughput (tok/s). Default strategy "balanced" minimizes adjusted price = blended price / (uptime factor × sqrt(throughput/100)); "price" picks the cheapest endpoint meeting thresholds; "speed" picks the fastest. Defaults: strategy balanced, minUptime 95%, minThroughput 30 tok/s. Once enabled, the selection is refreshed and enforced on every request of every OpenRouter model. Optional quantizations (e.g. ["fp8"]) restricts the pool; omitting it (or []) clears the restriction.',
+          'Enable permanent auto-cheapest mode, save the routing preferences, and immediately apply the best OpenRouter endpoint to the selected/default model. Weighted price accounts for prompt (uncached input), prompt-cache read (cacheHitRate, default 90% of input tokens) and completion (outputShare, default 5% of all tokens) pricing, plus provider uptime and output throughput (tok/s). Default strategy "balanced" minimizes adjusted price = weighted price / (uptime factor × sqrt(throughput/100)); "price" picks the lowest weighted price meeting thresholds; "speed" picks the fastest. Defaults: strategy balanced, minUptime 95%, minThroughput 30 tok/s, cacheHitRate 90%, outputShare 5%. Once enabled, the selection is refreshed and enforced on every request of every OpenRouter model you pick in OpenCode. Optional quantizations (e.g. ["fp8"]) and excludeServiceTiers (e.g. ["flex"], or ["standard"] for non-tier endpoints) restrict the pool; omitting them (or []) clears the restriction. When no model is configured yet, preferences are still saved and applied automatically to the next model picked in OpenCode.',
         input: AUTO_INPUT,
         options: { namespace: NAMESPACE, codemode: true },
         execute: async (rawInput, context) => {
@@ -396,6 +451,7 @@ export default Plugin.define({
               throw new Error("Auto-cheapest mode is disabled by plugin configuration (autoCheapest: false).")
             }
             const quantizations = parseAutoQuantizations(input.quantizations)
+            const excludeServiceTiers = parseAutoServiceTiers(input.excludeServiceTiers)
             const strategy = parseAutoStrategy(
               input.strategy,
               autoSettings.strategy ?? AUTO_DEFAULTS.strategy,
@@ -414,22 +470,79 @@ export default Plugin.define({
               0,
               Number.MAX_SAFE_INTEGER,
             )
-            await assertConfigEdit(context)
-            const { modelID } = resolveModelInput(
-              typeof input.model === "string" ? input.model : undefined,
-              configPath,
+            const cacheHitRate = parseAutoNumber(
+              input.cacheHitRate,
+              "cacheHitRate",
+              autoSettings.cacheHitRate ?? AUTO_DEFAULTS.cacheHitRate,
+              0,
+              100,
             )
+            const outputShare = parseAutoNumber(
+              input.outputShare,
+              "outputShare",
+              autoSettings.outputShare ?? AUTO_DEFAULTS.outputShare,
+              0,
+              100,
+            )
+            await assertConfigEdit(context)
+            const requestedModel = typeof input.model === "string" ? input.model : undefined
+            let modelID: string | undefined
+            try {
+              modelID = resolveModelInput(requestedModel, configPath).modelID
+            } catch (error) {
+              const message = error instanceof Error ? error.message : String(error)
+              if (requestedModel !== undefined || !/no default OpenRouter model/i.test(message)) throw error
+            }
             const previous = readPreferences(configPath)
             updateAutoPreferences(
               {
                 autoCheapest: true,
                 autoQuantizations: quantizations,
+                autoExcludeServiceTiers: excludeServiceTiers,
                 autoStrategy: strategy,
                 autoMinUptime: minUptime,
                 autoMinThroughput: minThroughput,
+                autoCacheHitRate: cacheHitRate,
+                autoOutputShare: outputShare,
               },
               configPath,
             )
+            if (modelID === undefined) {
+              return {
+                content: [
+                  "Auto-cheapest mode enabled; preferences saved.",
+                  ...formatAutoPickInfo({
+                    endpoint: undefined,
+                    strategy,
+                    minUptime,
+                    minThroughput,
+                    cacheHitRate,
+                    outputShare,
+                    ...(quantizations ? { quantizations } : {}),
+                    ...(excludeServiceTiers ? { excludeServiceTiers } : {}),
+                    relaxed: [],
+                    candidates: [],
+                    poolSize: 0,
+                    healthyPricedCount: 0,
+                  })
+                    .split("\n")
+                    .slice(0, 1),
+                  "No default OpenRouter model is configured yet. The plugin will apply these preferences automatically to every OpenRouter model you pick in OpenCode.",
+                ].join("\n"),
+                metadata: {
+                  model: null,
+                  configPath: resolveConfigPath(configPath),
+                  autoEnabled: true,
+                  autoQuantizations: quantizations,
+                  autoExcludeServiceTiers: excludeServiceTiers,
+                  strategy,
+                  minUptime,
+                  minThroughput,
+                  cacheHitRate,
+                  outputShare,
+                },
+              }
+            }
             let state: AutoCheapestState | undefined
             try {
               state = await auto.applyNow(modelID)
@@ -438,9 +551,12 @@ export default Plugin.define({
                 {
                   autoCheapest: previous.autoCheapest ?? true,
                   autoQuantizations: previous.autoQuantizations ?? null,
+                  autoExcludeServiceTiers: previous.autoExcludeServiceTiers ?? null,
                   autoStrategy: previous.autoStrategy ?? null,
                   autoMinUptime: previous.autoMinUptime ?? null,
                   autoMinThroughput: previous.autoMinThroughput ?? null,
+                  autoCacheHitRate: previous.autoCacheHitRate ?? null,
+                  autoOutputShare: previous.autoOutputShare ?? null,
                 },
                 configPath,
               )
@@ -464,18 +580,85 @@ export default Plugin.define({
                 configPath: state.configPath,
                 autoEnabled: true,
                 autoQuantizations: quantizations,
+                autoExcludeServiceTiers: excludeServiceTiers,
                 strategy: state.pick.strategy,
                 minUptime: state.pick.minUptime,
                 minThroughput: state.pick.minThroughput,
+                cacheHitRate: state.pick.cacheHitRate,
+                outputShare: state.pick.outputShare,
                 routing: state.routing,
                 changed: state.changed,
                 provider: endpoint.tag,
                 promptPerMillion: endpoint.promptPerMillion,
                 completionPerMillion: endpoint.completionPerMillion,
+                cacheReadPerMillion: endpoint.cacheReadPerMillion,
+                weightedPricePerMillion: top?.rawPrice ?? null,
                 adjustedScore: top?.adjustedPrice ?? null,
                 uptime30m: top?.uptime ?? null,
                 throughputP50: top?.throughput ?? null,
                 relaxed: state.pick.relaxed,
+              },
+            }
+          } catch (error) {
+            throw toolError(error)
+          }
+        },
+      })
+
+      editor.add({
+        name: "savings",
+        description:
+          'Calculate how much money auto-cheapest routing saved on real OpenCode OpenRouter usage. Reads assistant message tokens and recorded costs (which include prompt-cache reads at the routed endpoint price) from the local OpenCode database and compares actual cost against a reference price: "list" (default) = OpenRouter model catalog price without provider optimization, "average" = mean of healthy priced endpoints, "max" = most expensive healthy priced endpoint. Returns totals and a per-model breakdown in USD.',
+        input: SAVINGS_INPUT,
+        options: { namespace: NAMESPACE, codemode: true },
+        execute: async (rawInput, context) => {
+          try {
+            const input = asRecord(rawInput)
+            if (input.model !== undefined && typeof input.model !== "string") {
+              throw new Error("model must be a string.")
+            }
+            if (input.days !== undefined && (typeof input.days !== "number" || !Number.isFinite(input.days) || input.days < 0)) {
+              throw new Error("days must be a non-negative number.")
+            }
+            let baseline: SavingsBaseline = "list"
+            if (input.baseline !== undefined) {
+              if (input.baseline === "list" || input.baseline === "average" || input.baseline === "max") {
+                baseline = input.baseline
+              } else {
+                throw new Error('baseline must be one of "list", "average", or "max".')
+              }
+            }
+            const apiKey = await resolveApiKey()
+            const result = await computeSavings({
+              model: typeof input.model === "string" ? input.model : undefined,
+              days: typeof input.days === "number" ? Math.trunc(input.days) : 30,
+              baseline,
+              apiKey,
+              baseURL,
+              signal: context.signal,
+              configPath,
+              autoEnabled: auto.isEnabled(),
+            })
+            return {
+              content: formatSavingsFr(result),
+              metadata: {
+                baseline: result.baseline,
+                dbPath: result.dbPath,
+                days: result.days,
+                requests: result.totals.requests,
+                actualCost: result.totals.actualCost,
+                baselineCost: result.totals.baselineCost,
+                saved: result.totals.saved,
+                savedPercent: result.totals.savedPercent,
+                models: result.models.map((model) => ({
+                  model: model.modelID,
+                  requests: model.requests,
+                  actualCost: model.actualCost,
+                  baselineCost: model.baselineCost,
+                  saved: model.saved,
+                  savedPercent: model.savedPercent,
+                })),
+                notes: result.notes,
               },
             }
           } catch (error) {

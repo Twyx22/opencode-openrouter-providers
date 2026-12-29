@@ -33,6 +33,7 @@ import {
   type SelectionInput,
   type SortKey,
 } from "./core"
+import { computeSavings, formatSavingsFr, type SavingsBaseline } from "./savings"
 
 const SORT_KEYS: SortKey[] = ["price", "throughput", "latency", "uptime", "context", "name"]
 const ROUTING_SORTS = ["price", "throughput", "latency"] as const
@@ -44,6 +45,7 @@ interface CliOptions {
   model?: string
   list: boolean
   status: boolean
+  savings: boolean
   set?: string
   only?: string
   order?: string
@@ -55,6 +57,9 @@ interface CliOptions {
   strategy?: string
   minUptime?: string
   minThroughput?: string
+  cacheHitRate?: string
+  outputShare?: string
+  excludeServiceTiers?: string
   allowFallbacks?: boolean
   quantizations?: string
   sort?: string
@@ -69,6 +74,9 @@ interface CliOptions {
   all: boolean
   tools: boolean
   minContext?: string
+  days?: string
+  db?: string
+  baseline?: string
   positionals: string[]
 }
 
@@ -76,19 +84,23 @@ const HELP = `openrouter-provider — choisir et automatiser les providers OpenR
 
 Mode auto permanent (activé par défaut) :
   À CHAQUE requête de CHAQUE modèle OpenRouter, le plugin récupère les données OpenRouter en direct et
-  choisit le meilleur endpoint selon le prix (entrée + sortie par million de tokens), la disponibilité
-  (uptime 30 min / 1 j / 5 min) et le débit en tokens/seconde (tok/s), puis l'applique à la requête et à
-  la config du modèle. Le score "balanced" par défaut minimise :
-      prix ajusté = prix brut / (facteur uptime × sqrt(débit / 100 tok/s))
+  choisit le meilleur endpoint selon le prix pondéré (entrée non cachée + cache read + sortie, par million
+  de tokens), la disponibilité (uptime 30 min / 1 j / 5 min) et le débit (tok/s), puis l'applique à la
+  requête et à la config du modèle. Le prix pondéré tient compte du cache read :
+      prix pondéré = (1 - part sortie) × [(1 - taux cache) × prix prompt + taux cache × prix cache read]
+                     + part sortie × prix completion
+  avec par défaut : taux de cache 90 %, part de sortie 5 %. Le score "balanced" minimise :
+      prix ajusté = prix pondéré / (facteur uptime × sqrt(débit / 100 tok/s))
   avec des seuils par défaut : uptime >= 95 %, débit >= 30 tok/s. Les seuils sont relâchés progressivement
   si aucun endpoint ne les respecte. Un échec HTTP du provider déclenche un basculement automatique.
 
 Usage :
-  openrouter-provider --auto [modèles...] [options]  Activer le mode auto permanent et l'appliquer aux modèles indiqués
+  openrouter-provider --auto [modèles...] [options]  Activer le mode auto, enregistrer les préférences et les appliquer
                                                      (sans modèle : tous les modèles OpenRouter configurés dans OpenCode)
   openrouter-provider --manual                       Désactiver explicitement le mode auto (mode manuel)
   openrouter-provider --status [--json]              Afficher le mode, le routage actuel et les endpoints correspondants
   openrouter-provider --list [options]               Lister les endpoints disponibles
+  openrouter-provider --savings [options]            Calculer l'argent économisé sur l'historique OpenCode local
 
   Sélections manuelles (nécessitent --manual au préalable) :
   openrouter-provider [options]                      Sélecteur interactif manuel
@@ -107,9 +119,17 @@ Options :
   --allow-fallbacks              Autoriser OpenRouter à basculer vers un autre provider
   --no-fallbacks                 Interdire les fallbacks
   --quantizations fp8,fp16       Restreindre les quantifications (--auto ou sélections manuelles)
-  --strategy <mode>              Auto : balanced (défaut), price (prix brut le plus bas), speed (le plus rapide)
+  --exclude-service-tiers flex   Auto : exclure des tiers de service (standard, flex, priority, ultrafast)
+  --cache-hit-rate <pct>         Auto : part des tokens d'entrée lus dans le cache (0-100, défaut : 90)
+  --output-share <pct>           Auto : part des tokens facturés qui sont de la sortie (0-100, défaut : 5)
+  --strategy <mode>              Auto : balanced (défaut), price (prix pondéré le plus bas), speed (le plus rapide)
   --min-uptime <pct>             Auto : uptime minimal en % (défaut : 95)
   --min-throughput <tok/s>       Auto : débit minimal en tok/s (défaut : 30)
+  --days <n>                     --savings : période en jours (défaut : 30, 0 = tout l'historique)
+  --baseline <mode>              --savings : référence list (défaut, prix catalogue), average (moyenne des
+                                 endpoints sains) ou max (endpoint sain le plus cher)
+  --db <chemin>                  --savings : chemin vers opencode.db (défaut : ~/.local/share/opencode/opencode.db,
+                                 ou variable OPENCODE_DB)
   --sort <tri>                   Routage : price, throughput, latency ; --list accepte aussi uptime, context, name
   --max-price-prompt <$/M>       Prix max par million de tokens d'entrée
   --max-price-completion <$/M>   Prix max par million de tokens de sortie
@@ -122,7 +142,7 @@ Options :
   --tools                        Filtrer --list sur les endpoints avec support des outils
   --min-context <tokens>         Filtrer --list sur la fenêtre de contexte minimale
   --limit <n>                    Limiter les lignes de --list (défaut : 25)
-  --json                         Sortie JSON pour --list, --status et les sélections manuelles
+  --json                         Sortie JSON pour --list, --status, --savings et les sélections manuelles
   --simple                       Sélecteur interactif numéroté (sans mode plein écran)
   -h, --help                     Afficher cette aide
 
@@ -134,22 +154,28 @@ Raccourcis du sélecteur interactif (mode manuel) :
   r            routage automatique OpenRouter   Échap ou Ctrl+C  quitter
 
 Exemples :
+  openrouter-provider --auto --cache-hit-rate 90 --output-share 5 --exclude-service-tiers flex
   openrouter-provider --auto                                # tous les modèles OpenRouter configurés dans OpenCode
   openrouter-provider --auto deepseek/deepseek-v4.1-flash-1214
   openrouter-provider --auto deepseek/deepseek-v4.1-flash-1214 openai/gpt-6-luna
   openrouter-provider --auto -m deepseek/deepseek-v4.1-flash-1214 --quantizations fp8
   openrouter-provider --auto --strategy speed --min-uptime 99 --min-throughput 150
-  openrouter-provider --auto --strategy price --min-uptime 95 --min-throughput 50
+  openrouter-provider --savings                             # économies des 30 derniers jours
+  openrouter-provider --savings --days 0 --json             # tout l'historique en JSON
   openrouter-provider --manual                              # passer en mode manuel
   openrouter-provider --set morph/fp8                       # choix manuel (mode manuel requis)
   openrouter-provider --list --sort throughput --quantization fp8 --limit 15
 
+Configuration en une fois : lancez --auto avec vos préférences (elles sont enregistrées dans
+openrouter-providers.json). Ensuite, choisissez n'importe quel modèle OpenRouter dans OpenCode : le plugin
+le résout, applique ces préférences et le routage automatiquement, sans commande supplémentaire.
 Sans modèle, --auto applique le mode auto à tous les modèles OpenRouter configurés dans OpenCode (modèle par
 défaut et providers.openrouter.models) et ignore les modèles routeurs sans endpoints (openrouter/auto,
-openrouter/free). Les critères (stratégie, seuils, quantifications) sont communs à tous les modèles.
-Le mode auto s'applique à absolument chaque requête de chaque modèle OpenRouter et bascule automatiquement
-vers le meilleur endpoint dès que les prix, la disponibilité ou le débit changent. Les commandes manuelles
-sont refusées tant que le mode auto est actif : faites --manual d'abord, puis --auto pour le réactiver.
+openrouter/free). Les critères (stratégie, seuils, quantifications, tiers exclus, cache read, part de sortie)
+sont communs à tous les modèles. Le mode auto s'applique à absolument chaque requête de chaque modèle
+OpenRouter et bascule automatiquement vers le meilleur endpoint dès que les prix, la disponibilité ou le
+débit changent. Les commandes manuelles sont refusées tant que le mode auto est actif : faites --manual
+d'abord, puis --auto pour le réactiver.
 `
 
 class CliError extends Error {}
@@ -173,6 +199,20 @@ function parsePositiveInt(value: string, option: string): number {
   return Math.trunc(parsed)
 }
 
+function parseNonNegativeInt(value: string, option: string): number {
+  const parsed = Number(value)
+  if (!Number.isFinite(parsed) || parsed < 0) throw new CliError(`${option} doit être un entier positif ou nul.`)
+  return Math.trunc(parsed)
+}
+
+function parsePercent(value: string, option: string): number {
+  const parsed = Number(value)
+  if (!Number.isFinite(parsed) || parsed < 0 || parsed > 100) {
+    throw new CliError(`${option} doit être un pourcentage entre 0 et 100.`)
+  }
+  return parsed
+}
+
 function parseArgs(argv: string[]): CliOptions {
   const opts: CliOptions = {
     help: false,
@@ -180,6 +220,7 @@ function parseArgs(argv: string[]): CliOptions {
     json: false,
     list: false,
     status: false,
+    savings: false,
     filters: false,
     reset: false,
     auto: false,
@@ -198,6 +239,9 @@ function parseArgs(argv: string[]): CliOptions {
     "--order",
     "--ignore",
     "--quantizations",
+    "--exclude-service-tiers",
+    "--cache-hit-rate",
+    "--output-share",
     "--strategy",
     "--min-uptime",
     "--min-throughput",
@@ -209,6 +253,9 @@ function parseArgs(argv: string[]): CliOptions {
     "--search",
     "--limit",
     "--min-context",
+    "--days",
+    "--db",
+    "--baseline",
   ])
 
   for (let i = 0; i < argv.length; i++) {
@@ -251,6 +298,9 @@ function parseArgs(argv: string[]): CliOptions {
       case "--status":
         opts.status = true
         break
+      case "--savings":
+        opts.savings = true
+        break
       case "--set":
         opts.set = takeValue()
         break
@@ -287,6 +337,15 @@ function parseArgs(argv: string[]): CliOptions {
         break
       case "--quantizations":
         opts.quantizations = takeValue()
+        break
+      case "--exclude-service-tiers":
+        opts.excludeServiceTiers = takeValue()
+        break
+      case "--cache-hit-rate":
+        opts.cacheHitRate = takeValue()
+        break
+      case "--output-share":
+        opts.outputShare = takeValue()
         break
       case "--strategy":
         opts.strategy = takeValue()
@@ -333,6 +392,15 @@ function parseArgs(argv: string[]): CliOptions {
       case "--min-context":
         opts.minContext = takeValue()
         break
+      case "--days":
+        opts.days = takeValue()
+        break
+      case "--db":
+        opts.db = takeValue()
+        break
+      case "--baseline":
+        opts.baseline = takeValue()
+        break
       default:
         if (needsValue.has(name)) throw new CliError(`Option ${name} : valeur manquante.`)
         throw new CliError(`Option inconnue : ${name}`)
@@ -342,6 +410,7 @@ function parseArgs(argv: string[]): CliOptions {
   const hasAction =
     opts.list ||
     opts.status ||
+    opts.savings ||
     opts.set !== undefined ||
     opts.only !== undefined ||
     opts.order !== undefined ||
@@ -361,6 +430,7 @@ function parseArgs(argv: string[]): CliOptions {
   const modes = [
     opts.list,
     opts.status,
+    opts.savings,
     opts.set !== undefined,
     opts.only !== undefined,
     opts.order !== undefined,
@@ -372,7 +442,7 @@ function parseArgs(argv: string[]): CliOptions {
   ].filter(Boolean).length
   if (modes > 1) {
     throw new CliError(
-      "Une seule action à la fois : --auto, --manual, --list, --status, --set, --only, --order, --ignore, --filters ou --reset.",
+      "Une seule action à la fois : --auto, --manual, --list, --status, --savings, --set, --only, --order, --ignore, --filters ou --reset.",
     )
   }
   return opts
@@ -461,9 +531,13 @@ function describeAutoCriteriaFr(criteria: {
   strategy: AutoStrategy
   minUptime: number
   minThroughput: number
+  cacheHitRate: number
+  outputShare: number
   quantizations?: string[]
+  excludeServiceTiers?: string[]
 }): string {
-  return `strategy ${criteria.strategy}, uptime >= ${criteria.minUptime}%, débit >= ${criteria.minThroughput} tok/s, quantifications ${criteria.quantizations?.length ? criteria.quantizations.join(", ") : "toutes"}`
+  const tiers = criteria.excludeServiceTiers?.length ? `, tiers exclus ${criteria.excludeServiceTiers.join(", ")}` : ""
+  return `strategy ${criteria.strategy}, uptime >= ${criteria.minUptime}%, débit >= ${criteria.minThroughput} tok/s, cache read ${criteria.cacheHitRate}%, sortie ${criteria.outputShare}%, quantifications ${criteria.quantizations?.length ? criteria.quantizations.join(", ") : "toutes"}${tiers}`
 }
 
 function formatSelectResultFr(result: SelectResult): string {
@@ -1139,11 +1213,36 @@ function parseCliStrategy(value: string): AutoStrategy {
   throw new CliError(`Stratégie invalide : ${value}. Valeurs : balanced, price, speed.`)
 }
 
+function normalizeServiceTierList(values: string[]): string[] | undefined {
+  const items = [
+    ...new Set(
+      values
+        .map((item) => item.trim().toLowerCase())
+        .filter(Boolean)
+        .map((item) => (item === "default" || item === "none" ? "standard" : item)),
+    ),
+  ]
+  return items.length > 0 ? items : undefined
+}
+
+function envList(name: string): string[] | undefined {
+  const raw = process.env[name]
+  if (!raw) return undefined
+  const items = raw
+    .split(",")
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean)
+  return items.length > 0 ? [...new Set(items)] : undefined
+}
+
 function parseCliAutoCriteria(args: CliOptions): {
   quantizations?: string[]
+  excludeServiceTiers?: string[]
   strategy: AutoStrategy
   minUptime: number
   minThroughput: number
+  cacheHitRate: number
+  outputShare: number
 } {
   const quantizations =
     args.quantizations !== undefined
@@ -1152,6 +1251,14 @@ function parseCliAutoCriteria(args: CliOptions): {
           return items.length > 0 ? items : undefined
         })()
       : envAutoQuantizations()
+
+  const excludeServiceTiers =
+    args.excludeServiceTiers !== undefined
+      ? normalizeServiceTierList(splitList(args.excludeServiceTiers))
+      : (() => {
+          const env = envList("OPENROUTER_PROVIDERS_EXCLUDE_SERVICE_TIERS")
+          return env ? normalizeServiceTierList(env) : undefined
+        })()
 
   const strategyRaw = args.strategy ?? process.env.OPENROUTER_PROVIDERS_AUTO_STRATEGY
   const strategy = strategyRaw === undefined ? AUTO_DEFAULTS.strategy : parseCliStrategy(strategyRaw)
@@ -1168,7 +1275,19 @@ function parseCliAutoCriteria(args: CliOptions): {
       ? AUTO_DEFAULTS.minThroughput
       : parseNonNegativeNumber(throughputRaw, "--min-throughput")
 
-  return { quantizations, strategy, minUptime, minThroughput }
+  const cacheHitRateRaw = args.cacheHitRate ?? process.env.OPENROUTER_PROVIDERS_CACHE_HIT_RATE
+  const cacheHitRate =
+    cacheHitRateRaw === undefined
+      ? AUTO_DEFAULTS.cacheHitRate
+      : parsePercent(cacheHitRateRaw, "--cache-hit-rate")
+
+  const outputShareRaw = args.outputShare ?? process.env.OPENROUTER_PROVIDERS_OUTPUT_SHARE
+  const outputShare =
+    outputShareRaw === undefined
+      ? AUTO_DEFAULTS.outputShare
+      : parsePercent(outputShareRaw, "--output-share")
+
+  return { quantizations, excludeServiceTiers, strategy, minUptime, minThroughput, cacheHitRate, outputShare }
 }
 
 function autoFailureNote(modelID: string, error: unknown): string {
@@ -1182,7 +1301,29 @@ function autoFailureNote(modelID: string, error: unknown): string {
 async function runAuto(args: CliOptions, apiKey: string | undefined): Promise<number> {
   const criteria = parseCliAutoCriteria(args)
   const explicitModels = [...(args.model !== undefined ? [args.model] : []), ...args.positionals]
-  const models = autoTargetModels(explicitModels)
+  let models: string[]
+  try {
+    models = autoTargetModels(explicitModels)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    if (explicitModels.length > 0 || !/none is configured/i.test(message)) throw error
+    // No OpenRouter model configured yet: still persist the preferences so the plugin applies them to every
+    // model picked later in OpenCode.
+    updateAutoPreferences({
+      autoCheapest: true,
+      autoQuantizations: criteria.quantizations ?? null,
+      autoExcludeServiceTiers: criteria.excludeServiceTiers ?? null,
+      autoStrategy: criteria.strategy,
+      autoMinUptime: criteria.minUptime,
+      autoMinThroughput: criteria.minThroughput,
+      autoCacheHitRate: criteria.cacheHitRate,
+      autoOutputShare: criteria.outputShare,
+    })
+    console.log(
+      "Mode auto permanent actif : préférences enregistrées. Aucun modèle OpenRouter n'est encore configuré dans OpenCode ; le plugin appliquera automatiquement ces préférences dès que vous choisirez un modèle dans OpenCode.",
+    )
+    return 0
+  }
   const results: SelectResult[] = []
   const failures: Array<{ modelID: string; error: unknown }> = []
   for (const model of models) {
@@ -1199,9 +1340,12 @@ async function runAuto(args: CliOptions, apiKey: string | undefined): Promise<nu
   updateAutoPreferences({
     autoCheapest: true,
     autoQuantizations: criteria.quantizations ?? null,
+    autoExcludeServiceTiers: criteria.excludeServiceTiers ?? null,
     autoStrategy: criteria.strategy,
     autoMinUptime: criteria.minUptime,
     autoMinThroughput: criteria.minThroughput,
+    autoCacheHitRate: criteria.cacheHitRate,
+    autoOutputShare: criteria.outputShare,
   })
   console.log("Mode auto permanent actif : le meilleur endpoint est sélectionné et appliqué à chaque requête de chaque modèle.\n")
   results.forEach((result, index) => {
@@ -1213,6 +1357,31 @@ async function runAuto(args: CliOptions, apiKey: string | undefined): Promise<nu
   }
   // Explicitly requested models are expected to work: report partial failures in the exit code.
   return explicitModels.length > 0 && failures.length > 0 ? 1 : 0
+}
+
+function parseSavingsBaseline(value: string | undefined): SavingsBaseline {
+  if (value === undefined) return "list"
+  const normalized = value.trim().toLowerCase()
+  if (normalized === "list" || normalized === "average" || normalized === "max") return normalized
+  throw new CliError(`Référence invalide : ${value}. Valeurs : list, average, max.`)
+}
+
+async function runSavings(args: CliOptions, apiKey: string | undefined): Promise<number> {
+  const days = args.days !== undefined ? parseNonNegativeInt(args.days, "--days") : 30
+  const result = await computeSavings({
+    dbPath: args.db,
+    days,
+    model: args.model,
+    baseline: parseSavingsBaseline(args.baseline),
+    apiKey,
+    autoEnabled: isAutoCheapestEnabled(),
+  })
+  if (args.json) {
+    console.log(JSON.stringify(result, null, 2))
+    return 0
+  }
+  console.log(formatSavingsFr(result))
+  return 0
 }
 
 async function runInteractive(args: CliOptions, apiKey: string | undefined): Promise<number> {
@@ -1274,6 +1443,7 @@ async function main(): Promise<number> {
     const apiKey = resolveCliApiKey()
     if (args.list) return await runList(args, apiKey)
     if (args.status) return await runStatus(args, apiKey)
+    if (args.savings) return await runSavings(args, apiKey)
     if (args.auto) return await runAuto(args, apiKey)
     if (args.manual) {
       setAutoCheapestEnabled(false)

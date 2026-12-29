@@ -67,7 +67,10 @@ describe("AutoCheapestService", () => {
         strategy: "balanced",
         minUptime: 95,
         minThroughput: 30,
+        cacheHitRate: 90,
+        outputShare: 5,
         quantizations: undefined,
+        excludeServiceTiers: undefined,
       })
 
       await service.onModelResolved(MODEL_ID)
@@ -151,6 +154,36 @@ describe("AutoCheapestService", () => {
     })
   })
 
+  test("applies saved preferences automatically to any model picked later in OpenCode", async () => {
+    await withTempDir(async (dir) => {
+      const configPath = writeBaseConfig(dir)
+      updateAutoPreferences(
+        { autoExcludeServiceTiers: ["flex"], autoCacheHitRate: 95, autoOutputShare: 2 },
+        configPath,
+      )
+      const service = new AutoCheapestService({
+        configPath,
+        fetchImpl: fakeFetch(),
+        resolveApiKey: async () => "test-key",
+        settings: { hardEnabled: true, refreshMinutes: 10 },
+        log: () => {},
+      })
+      // Model not present anywhere in opencode.jsonc before the user picks it in OpenCode.
+      const picked = "z-ai/glm-5.3-flash"
+      await service.onModelResolved(picked)
+      expect(service.criteria()).toMatchObject({
+        cacheHitRate: 95,
+        outputShare: 2,
+        excludeServiceTiers: ["flex"],
+      })
+      const parsed = readConfig(configPath)
+      expect(getProviderRouting(parsed.json, picked)).toEqual({ only: ["mid-good"], allow_fallbacks: false })
+      const override = await service.providerOverride(picked)
+      expect(override?.only).toEqual(["mid-good"])
+      service.stop()
+    })
+  })
+
   test("reconciles manual config edits after onConfigUpdated when auto is enabled", async () => {
     await withTempDir(async (dir) => {
       const configPath = writeBaseConfig(dir)
@@ -201,16 +234,22 @@ describe("AutoCheapestService", () => {
       process.env.OPENROUTER_PROVIDERS_AUTO_CHEAPEST = "0"
       process.env.OPENROUTER_PROVIDERS_REFRESH_MINUTES = "42"
       process.env.OPENROUTER_PROVIDERS_AUTO_QUANTIZATIONS = "FP8, fp16"
+      process.env.OPENROUTER_PROVIDERS_EXCLUDE_SERVICE_TIERS = "flex, standard"
       process.env.OPENROUTER_PROVIDERS_AUTO_STRATEGY = "speed"
       process.env.OPENROUTER_PROVIDERS_MIN_UPTIME = "99"
       process.env.OPENROUTER_PROVIDERS_MIN_THROUGHPUT = "120"
+      process.env.OPENROUTER_PROVIDERS_CACHE_HIT_RATE = "95"
+      process.env.OPENROUTER_PROVIDERS_OUTPUT_SHARE = "2"
       expect(autoSettingsFrom({})).toEqual({
         hardEnabled: false,
         refreshMinutes: 42,
         quantizations: ["fp8", "fp16"],
+        excludeServiceTiers: ["flex", "standard"],
         strategy: "speed",
         minUptime: 99,
         minThroughput: 120,
+        cacheHitRate: 95,
+        outputShare: 2,
       })
       expect(autoSettingsFrom({ autoCheapest: true, autoRefreshMinutes: 0.2 }).refreshMinutes).toBe(1)
     } finally {
@@ -218,9 +257,12 @@ describe("AutoCheapestService", () => {
         "OPENROUTER_PROVIDERS_AUTO_CHEAPEST",
         "OPENROUTER_PROVIDERS_REFRESH_MINUTES",
         "OPENROUTER_PROVIDERS_AUTO_QUANTIZATIONS",
+        "OPENROUTER_PROVIDERS_EXCLUDE_SERVICE_TIERS",
         "OPENROUTER_PROVIDERS_AUTO_STRATEGY",
         "OPENROUTER_PROVIDERS_MIN_UPTIME",
         "OPENROUTER_PROVIDERS_MIN_THROUGHPUT",
+        "OPENROUTER_PROVIDERS_CACHE_HIT_RATE",
+        "OPENROUTER_PROVIDERS_OUTPUT_SHARE",
       ]) {
         if (previous[key] === undefined) delete process.env[key]
         else process.env[key] = previous[key]
@@ -269,6 +311,8 @@ describe("selectCheapestProvider", () => {
       )
       expect(relaxed.auto?.relaxed).toEqual(["throughput"])
       expect(relaxed.warnings.join(" ")).toContain("relaxed: throughput")
+      // In the fetched fixture payload every endpoint has the same cache-read price, so mid-good still wins once
+      // the throughput threshold is relaxed.
       expect(relaxed.routing).toEqual({ only: ["mid-good"], allow_fallbacks: false })
 
       await expect(selectCheapestProvider({}, { ...options, quantizations: ["int4"] })).rejects.toThrow(
@@ -322,7 +366,13 @@ describe("listProviders", () => {
         { configPath, prefetched: SAMPLE_MODEL },
       )
       expect(result.autoEnabled).toBe(true)
-      expect(result.autoCriteria).toEqual({ strategy: "balanced", minUptime: 95, minThroughput: 30 })
+      expect(result.autoCriteria).toEqual({
+        strategy: "balanced",
+        minUptime: 95,
+        minThroughput: 30,
+        cacheHitRate: 90,
+        outputShare: 5,
+      })
       expect(result.total).toBe(SAMPLE_MODEL.endpoints.length)
       expect(result.rows).toHaveLength(3)
       const output = formatListResult(result)
@@ -341,6 +391,8 @@ describe("listProviders", () => {
         strategy: "speed",
         minUptime: 98,
         minThroughput: 120,
+        cacheHitRate: 90,
+        outputShare: 5,
         quantizations: ["fp8"],
       })
       expect(formatListResult(updated)).toContain("quantizations fp8")

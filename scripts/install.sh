@@ -11,7 +11,7 @@ if ! command -v bun >/dev/null 2>&1; then
 fi
 
 mkdir -p "$PLUGIN_DIR" "$BIN_DIR"
-for file in index.ts auto.ts core.ts cli.ts package.json bun.lock README.md LICENSE; do
+for file in index.ts auto.ts core.ts cli.ts savings.ts package.json bun.lock README.md LICENSE; do
   cp "$REPO/$file" "$PLUGIN_DIR/$file"
 done
 

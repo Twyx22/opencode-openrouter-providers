@@ -3,7 +3,12 @@
   "autoQuantizations": [
     "fp8"
   ],
+  "autoExcludeServiceTiers": [
+    "flex"
+  ],
   "autoStrategy": "balanced",
   "autoMinUptime": 95,
-  "autoMinThroughput": 30
+  "autoMinThroughput": 30,
+  "autoCacheHitRate": 90,
+  "autoOutputShare": 5
 }

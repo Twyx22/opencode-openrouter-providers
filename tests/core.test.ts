@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import {
+  autoCriteriaFromPreferences,
   autoRequestOverride,
   autoRouting,
   autoTargetModels,
@@ -126,6 +127,7 @@ describe("toEndpoint", () => {
     expect(endpoint.promptPerMillion).toBe(0.045)
     expect(endpoint.completionPerMillion).toBe(0.27)
     expect(endpoint.cacheReadPerMillion).toBe(0.002)
+    expect(endpoint.cacheWritePerMillion).toBe(0.0005)
     expect(endpoint.uptime30m).toBe(100)
     expect(endpoint.throughputP50).toBe(200)
     expect(endpoint.latencyP50Ms).toBe(432.5)
@@ -203,15 +205,21 @@ describe("auto selection scoring", () => {
     expect(pick.strategy).toBe("balanced")
     expect(pick.minUptime).toBe(95)
     expect(pick.minThroughput).toBe(30)
+    expect(pick.cacheHitRate).toBe(90)
+    expect(pick.outputShare).toBe(5)
     expect(pick.endpoint?.tag).toBe("mid-good")
     expect(pick.relaxed).toEqual([])
     const top = pick.candidates[0]!
     expect(top.endpoint.tag).toBe("mid-good")
-    expect(top.rawPrice).toBeCloseTo(0.3, 6)
+    // Default mix: 9.5% prompt, 85.5% cache read (falls back to prompt price when unknown), 5% completion.
+    expect(top.rawPrice).toBeCloseTo(0.105, 6)
+    expect(top.promptPrice).toBeCloseTo(0.1, 6)
+    expect(top.cacheReadPrice).toBeCloseTo(0.1, 6)
+    expect(top.completionPrice).toBeCloseTo(0.2, 6)
     expect(top.uptime).toBe(100)
     expect(top.throughput).toBe(150)
     expect(top.throughputFactor).toBeCloseTo(Math.sqrt(1.5), 6)
-    expect(top.adjustedPrice).toBeCloseTo(0.3 / Math.sqrt(1.5), 6)
+    expect(top.adjustedPrice).toBeCloseTo(0.105 / Math.sqrt(1.5), 6)
     const tags = pick.candidates.map((candidate) => candidate.endpoint.tag)
     expect(tags).not.toContain("unhealthy-cheap")
     expect(tags).not.toContain("cheap-slow")
@@ -231,10 +239,61 @@ describe("auto selection scoring", () => {
 
   test("balanced with lower thresholds prefers cheap endpoints and weights uptime", () => {
     const pick = selectAutoEndpoint(SAMPLE_MODEL, { minUptime: 80, minThroughput: 10 })
-    expect(pick.endpoint?.tag).toBe("cheap-flaky")
-    const top = pick.candidates[0]!
+    // cheap-slow: 0.024 / sqrt(0.2) = 0.0537 beats cheap-flaky: 0.0525 / 0.9 = 0.0583
+    expect(pick.endpoint?.tag).toBe("cheap-slow")
+
+    const flaky = makeEndpoint({
+      tag: "flaky-cheap",
+      promptPerMillion: 0.02,
+      completionPerMillion: 0.1,
+      cacheReadPerMillion: 0.02,
+      uptime30m: 90,
+      throughputP50: 100,
+    })
+    const uptimeWeighted = selectAutoEndpoint(
+      {
+        ...SAMPLE_MODEL,
+        endpoints: [SAMPLE_MODEL.endpoints.find((endpoint) => endpoint.tag === "cheap-slow")!, flaky],
+      },
+      { minUptime: 80, minThroughput: 10 },
+    )
+    expect(uptimeWeighted.endpoint?.tag).toBe("flaky-cheap")
+    const top = uptimeWeighted.candidates[0]!
     expect(top.uptimeFactor).toBeCloseTo(0.9, 6)
-    expect(top.adjustedPrice).toBeCloseTo(0.15 / 0.9, 6)
+    expect(top.rawPrice).toBeCloseTo(0.024, 6)
+    expect(top.adjustedPrice).toBeCloseTo(0.024 / 0.9, 6)
+  })
+
+  test("cache read price is weighted into raw and adjusted price", () => {
+    const expensiveCache = makeEndpoint({
+      tag: "expensive-cache",
+      promptPerMillion: 0.05,
+      completionPerMillion: 0.1,
+      cacheReadPerMillion: 0.05,
+      uptime30m: 100,
+      throughputP50: 100,
+    })
+    const cheapCache = makeEndpoint({
+      tag: "cheap-cache",
+      promptPerMillion: 0.2,
+      completionPerMillion: 0.1,
+      cacheReadPerMillion: 0.001,
+      uptime30m: 100,
+      throughputP50: 100,
+    })
+    const model = { ...SAMPLE_MODEL, endpoints: [expensiveCache, cheapCache] }
+
+    const cacheAware = selectAutoEndpoint(model)
+    expect(cacheAware.endpoint?.tag).toBe("cheap-cache")
+    // 9.5% x 0.2 + 85.5% x 0.001 + 5% x 0.1 = 0.024855
+    expect(cacheAware.candidates[0]!.rawPrice).toBeCloseTo(0.024855, 6)
+
+    // Without any cache discount assumption, the ordering flips to the cheaper prompt price.
+    const noCache = selectAutoEndpoint(model, { cacheHitRate: 0, outputShare: 50 })
+    expect(noCache.endpoint?.tag).toBe("expensive-cache")
+    expect(noCache.candidates[0]!.rawPrice).toBeCloseTo(0.5 * 0.05 + 0.5 * 0.1, 6)
+    expect(noCache.cacheHitRate).toBe(0)
+    expect(noCache.outputShare).toBe(50)
   })
 
   test("quantization filter restricts the candidate pool", () => {
@@ -243,10 +302,45 @@ describe("auto selection scoring", () => {
     expect(pick.quantizations).toEqual(["bf16"])
   })
 
+  test("service tier exclusion removes tiers without relaxing the filter", () => {
+    const flex = makeEndpoint({
+      tag: "provider/flex",
+      promptPerMillion: 0.02,
+      completionPerMillion: 0.05,
+      cacheReadPerMillion: 0.002,
+      uptime30m: 100,
+      throughputP50: 100,
+      serviceTier: "flex",
+    })
+    const standard = makeEndpoint({
+      tag: "provider/standard",
+      promptPerMillion: 0.2,
+      completionPerMillion: 0.5,
+      cacheReadPerMillion: 0.02,
+      uptime30m: 100,
+      throughputP50: 100,
+      serviceTier: null,
+    })
+    const model = { ...SAMPLE_MODEL, endpoints: [flex, standard] }
+
+    expect(selectAutoEndpoint(model).endpoint?.tag).toBe("provider/flex")
+
+    const noFlex = selectAutoEndpoint(model, { excludeServiceTiers: ["FLEX"] })
+    expect(noFlex.endpoint?.tag).toBe("provider/standard")
+    expect(noFlex.excludeServiceTiers).toEqual(["flex"])
+
+    const onlyFlex = selectAutoEndpoint(model, { excludeServiceTiers: ["standard"] })
+    expect(onlyFlex.endpoint?.tag).toBe("provider/flex")
+
+    const none = selectAutoEndpoint(model, { excludeServiceTiers: ["flex", "standard"] })
+    expect(none.endpoint).toBeUndefined()
+    expect(none.candidates).toHaveLength(0)
+  })
+
   test("unknown uptime and throughput are neutral factors", () => {
     const unknown = makeEndpoint({
       tag: "unknown",
-      promptPerMillion: 0.2,
+      promptPerMillion: 0.02,
       completionPerMillion: 0,
       uptime30m: null,
       throughputP50: null,
@@ -259,7 +353,7 @@ describe("auto selection scoring", () => {
     expect(top.endpoint.tag).toBe("unknown")
     expect(top.uptimeFactor).toBe(1)
     expect(top.throughputFactor).toBe(1)
-    expect(top.adjustedPrice).toBeCloseTo(0.2, 6)
+    expect(top.adjustedPrice).toBeCloseTo(0.019, 6)
   })
 
   test("relaxes throughput first, then uptime, and reports it", () => {
@@ -303,6 +397,10 @@ describe("auto selection scoring", () => {
     expect(info).toContain("strategy balanced")
     expect(info).toContain("uptime >= 95%")
     expect(info).toContain("throughput >= 30 tok/s")
+    expect(info).toContain("cache hit 90%")
+    expect(info).toContain("output share 5%")
+    expect(info).toContain("cache read 85.5%")
+    expect(info).toContain("weighted $0.1050/M")
     expect(info).toContain("adjusted $")
     expect(info).toContain("uptime 100%")
     expect(info).toContain("150 tok/s")
@@ -345,6 +443,39 @@ describe("preferences", () => {
       })
 
       updateAutoPreferences({ autoQuantizations: null, autoStrategy: null, autoMinUptime: null }, configPath)
+      expect(readPreferences(configPath)).toEqual({
+        autoCheapest: true,
+        autoMinThroughput: 0,
+      })
+
+      updateAutoPreferences(
+        {
+          autoExcludeServiceTiers: ["FLEX", "default", " flex "],
+          autoCacheHitRate: 150,
+          autoOutputShare: -5,
+        },
+        configPath,
+      )
+      expect(readPreferences(configPath)).toEqual({
+        autoCheapest: true,
+        autoExcludeServiceTiers: ["flex", "standard"],
+        autoMinThroughput: 0,
+        autoCacheHitRate: 100,
+        autoOutputShare: 0,
+      })
+      expect(autoCriteriaFromPreferences(configPath)).toEqual({
+        strategy: "balanced",
+        minUptime: 95,
+        minThroughput: 0,
+        cacheHitRate: 100,
+        outputShare: 0,
+        excludeServiceTiers: ["flex", "standard"],
+      })
+
+      updateAutoPreferences(
+        { autoExcludeServiceTiers: null, autoCacheHitRate: null, autoOutputShare: null },
+        configPath,
+      )
       expect(readPreferences(configPath)).toEqual({
         autoCheapest: true,
         autoMinThroughput: 0,

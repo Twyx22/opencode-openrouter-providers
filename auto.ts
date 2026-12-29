@@ -32,9 +32,12 @@ export interface AutoSettings {
   hardEnabled: boolean
   refreshMinutes: number
   quantizations?: string[]
+  excludeServiceTiers?: string[]
   strategy?: AutoStrategy
   minUptime?: number
   minThroughput?: number
+  cacheHitRate?: number
+  outputShare?: number
 }
 
 export interface AutoCheapestOptions {
@@ -107,6 +110,10 @@ export function autoSettingsFrom(options: Record<string, unknown>): AutoSettings
     listFromOption(options.autoQuantizations) ??
     listFromOption(process.env.OPENROUTER_PROVIDERS_AUTO_QUANTIZATIONS)
 
+  const excludeServiceTiers =
+    listFromOption(options.autoExcludeServiceTiers) ??
+    listFromOption(process.env.OPENROUTER_PROVIDERS_EXCLUDE_SERVICE_TIERS)
+
   const strategy =
     strategyFromOption(options.autoStrategy) ??
     strategyFromOption(process.env.OPENROUTER_PROVIDERS_AUTO_STRATEGY)
@@ -119,22 +126,34 @@ export function autoSettingsFrom(options: Record<string, unknown>): AutoSettings
   )
   const minThroughput = minThroughputRaw === undefined ? undefined : Math.max(0, minThroughputRaw)
 
+  const cacheHitRateRaw = numberFromOption(options.autoCacheHitRate ?? process.env.OPENROUTER_PROVIDERS_CACHE_HIT_RATE)
+  const cacheHitRate = cacheHitRateRaw === undefined ? undefined : Math.min(100, Math.max(0, cacheHitRateRaw))
+
+  const outputShareRaw = numberFromOption(options.autoOutputShare ?? process.env.OPENROUTER_PROVIDERS_OUTPUT_SHARE)
+  const outputShare = outputShareRaw === undefined ? undefined : Math.min(100, Math.max(0, outputShareRaw))
+
   return {
     hardEnabled,
     refreshMinutes,
     ...(quantizations ? { quantizations } : {}),
+    ...(excludeServiceTiers ? { excludeServiceTiers } : {}),
     ...(strategy ? { strategy } : {}),
     ...(minUptime !== undefined ? { minUptime } : {}),
     ...(minThroughput !== undefined ? { minThroughput } : {}),
+    ...(cacheHitRate !== undefined ? { cacheHitRate } : {}),
+    ...(outputShare !== undefined ? { outputShare } : {}),
   }
 }
 
 function criteriaKey(criteria: AutoCriteria): string {
   return JSON.stringify([
     criteria.quantizations ?? [],
+    criteria.excludeServiceTiers ?? [],
     criteria.strategy,
     criteria.minUptime,
     criteria.minThroughput,
+    criteria.cacheHitRate,
+    criteria.outputShare,
   ])
 }
 
@@ -219,14 +238,23 @@ export class AutoCheapestService {
   }
 
   /** Effective criteria: stored preferences, then plugin/env defaults, then built-in defaults. */
-  criteria(): AutoCriteria & { strategy: AutoStrategy; minUptime: number; minThroughput: number } {
+  criteria(): AutoCriteria & {
+    strategy: AutoStrategy
+    minUptime: number
+    minThroughput: number
+    cacheHitRate: number
+    outputShare: number
+  } {
     const prefs = readPreferences(this.options.configPath)
     const settings = this.options.settings
     return {
       strategy: prefs.autoStrategy ?? settings.strategy ?? AUTO_DEFAULTS.strategy,
       minUptime: prefs.autoMinUptime ?? settings.minUptime ?? AUTO_DEFAULTS.minUptime,
       minThroughput: prefs.autoMinThroughput ?? settings.minThroughput ?? AUTO_DEFAULTS.minThroughput,
+      cacheHitRate: prefs.autoCacheHitRate ?? settings.cacheHitRate ?? AUTO_DEFAULTS.cacheHitRate,
+      outputShare: prefs.autoOutputShare ?? settings.outputShare ?? AUTO_DEFAULTS.outputShare,
       quantizations: prefs.autoQuantizations ?? settings.quantizations,
+      excludeServiceTiers: prefs.autoExcludeServiceTiers ?? settings.excludeServiceTiers,
     }
   }
 
@@ -266,11 +294,17 @@ export class AutoCheapestService {
     const failedTags = this.activeFailedTags(modelID)
     const pick = selectAutoEndpoint(model, { ...criteria, excludeTags: failedTags })
     if (!pick.endpoint) {
+      const quantNote = criteria.quantizations?.length
+        ? ` and quantization ${criteria.quantizations.join("/")}`
+        : ""
+      const tierNote = criteria.excludeServiceTiers?.length
+        ? ` excluding service tiers ${criteria.excludeServiceTiers.join("/")}`
+        : ""
       throw new Error(
         model.endpoints.length === 0
           ? "router model without provider endpoints (openrouter/auto, openrouter/free); skipping"
-          : criteria.quantizations?.length
-            ? `no healthy endpoint with known pricing and quantization ${criteria.quantizations.join("/")}`
+          : criteria.quantizations?.length || criteria.excludeServiceTiers?.length
+            ? `no healthy endpoint with known pricing${quantNote}${tierNote}`
             : "no healthy endpoint with known prompt/completion pricing",
       )
     }

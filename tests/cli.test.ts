@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
+import { Database } from "bun:sqlite"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
@@ -37,11 +38,37 @@ function routerPayload(id: string, name: string) {
   return { data: { id, name, endpoints: [] } }
 }
 
+function catalogPayload() {
+  return {
+    data: [
+      {
+        id: MODEL_ID,
+        pricing: {
+          prompt: "0.00000002",
+          completion: "0.0000001",
+          input_cache_read: "0.000000018",
+          input_cache_write: "0.000000005",
+        },
+      },
+      {
+        id: OTHER_MODEL,
+        pricing: {
+          prompt: "0.0000001",
+          completion: "0.0000005",
+          input_cache_read: "0.00000001",
+        },
+      },
+      { id: "openrouter/free", pricing: { prompt: "0", completion: "0" } },
+    ],
+  }
+}
+
 let baseURL = ""
 const server = Bun.serve({
   port: 0,
   fetch(request) {
     const url = new URL(request.url)
+    if (url.pathname === "/api/v1/models") return Response.json(catalogPayload())
     if (url.pathname === `/api/v1/models/${MODEL_ID}/endpoints`) return Response.json(rawPayload())
     if (url.pathname === `/api/v1/models/${OTHER_MODEL}/endpoints`) return Response.json(gptPayload())
     if (url.pathname === "/api/v1/models/openrouter/free/endpoints") {
@@ -218,6 +245,134 @@ describe("CLI --auto model selection", () => {
       const parsed = readConfig(configPath).json as any
       expect(getProviderRouting(parsed, MODEL_ID)).toEqual({ only: ["mid-good"], allow_fallbacks: false })
       expect(readPreferences(configPath).autoCheapest).toBe(true)
+    })
+  })
+
+  test("persists cache-aware criteria and excluded service tiers with --auto", async () => {
+    await withTempDir(async (dir) => {
+      const configPath = writeConfig(dir)
+      const result = await runCli(configPath, [
+        "--auto",
+        MODEL_ID,
+        "--cache-hit-rate",
+        "95",
+        "--output-share",
+        "2",
+        "--exclude-service-tiers",
+        "flex",
+      ])
+      expect(result.exitCode).toBe(0)
+      expect(result.stdout).toContain("cache hit 95%")
+      expect(result.stdout).toContain("output share 2%")
+      expect(result.stdout).toContain("excluded service tiers flex")
+      expect(readPreferences(configPath)).toMatchObject({
+        autoCheapest: true,
+        autoCacheHitRate: 95,
+        autoOutputShare: 2,
+        autoExcludeServiceTiers: ["flex"],
+      })
+    })
+  })
+
+  test("--auto without any configured OpenRouter model still saves the preferences for later models", async () => {
+    await withTempDir(async (dir) => {
+      const configPath = path.join(dir, "opencode.jsonc")
+      writeFileSync(configPath, `{ "model": "anthropic/claude-sonnet-4" }\n`, "utf8")
+      const result = await runCli(configPath, ["--auto", "--cache-hit-rate", "80"])
+      expect(result.exitCode).toBe(0)
+      expect(result.stdout).toContain("préférences enregistrées")
+      expect(readPreferences(configPath)).toMatchObject({
+        autoCheapest: true,
+        autoCacheHitRate: 80,
+        autoOutputShare: 5,
+      })
+      const parsed = readConfig(configPath).json as any
+      expect(parsed.providers).toBeUndefined()
+    })
+  })
+})
+
+describe("CLI --savings", () => {
+  function writeUsageDb(dir: string): string {
+    const dbPath = path.join(dir, "opencode.db")
+    const db = new Database(dbPath)
+    db.run(`CREATE TABLE session_message (
+      id text PRIMARY KEY,
+      session_id text NOT NULL,
+      type text NOT NULL,
+      seq integer NOT NULL,
+      time_created integer NOT NULL,
+      time_updated integer NOT NULL,
+      data text NOT NULL
+    )`)
+    const now = Date.now()
+    db.query(
+      "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).run(
+      "msg_1",
+      "ses_test",
+      "assistant",
+      1,
+      now - 1000,
+      now - 1000,
+      JSON.stringify({
+        time: { created: now - 1000, completed: now - 500 },
+        model: { id: MODEL_ID, providerID: "openrouter" },
+        cost: 0.001,
+        tokens: { input: 1000, output: 100, reasoning: 0, cache: { read: 1_000_000, write: 0 } },
+      }),
+    )
+    db.close()
+    return dbPath
+  }
+
+  test("prints savings vs OpenRouter catalog price including cache reads (text and JSON)", async () => {
+    await withTempDir(async (dir) => {
+      const configPath = writeConfig(dir)
+      const dbPath = writeUsageDb(dir)
+      const text = await runCli(configPath, ["--savings", "--db", dbPath, "--days", "0"])
+      expect(text.exitCode).toBe(0)
+      // 1000*0.02 + 100*0.1 + 1e6*0.018 = 18030/M -> baseline $0.01803; actual $0.001 -> saved $0.01703
+      expect(text.stdout).toContain("Économie totale : $0.0170")
+      expect(text.stdout).toContain("Référence : prix catalogue OpenRouter du modèle")
+      expect(text.stdout).toContain(MODEL_ID)
+      expect(text.stdout).toContain("cache read")
+
+      const json = await runCli(configPath, ["--savings", "--db", dbPath, "--days", "0", "--json"])
+      expect(json.exitCode).toBe(0)
+      const parsed = JSON.parse(json.stdout)
+      expect(parsed.baseline).toBe("list")
+      expect(parsed.totals.requests).toBe(1)
+      expect(parsed.totals.actualCost).toBeCloseTo(0.001, 9)
+      expect(parsed.totals.baselineCost).toBeCloseTo(0.01803, 9)
+      expect(parsed.totals.saved).toBeCloseTo(0.01703, 9)
+      expect(parsed.models[0].modelID).toBe(MODEL_ID)
+
+      const average = await runCli(configPath, [
+        "--savings",
+        "--db",
+        dbPath,
+        "--days",
+        "0",
+        "--baseline",
+        "average",
+        "--json",
+      ])
+      expect(average.exitCode).toBe(0)
+      expect(JSON.parse(average.stdout).baseline).toBe("average")
+    })
+  })
+
+  test("reports an error for an unknown baseline or missing database", async () => {
+    await withTempDir(async (dir) => {
+      const configPath = writeConfig(dir)
+      const badBaseline = await runCli(configPath, ["--savings", "--baseline", "nope"])
+      expect(badBaseline.exitCode).toBe(2)
+      expect(badBaseline.stderr).toContain("Référence invalide")
+
+      const missingDb = await runCli(configPath, ["--savings", "--db", path.join(dir, "missing.db")])
+      expect(missingDb.exitCode).toBe(1)
+      expect(missingDb.stderr).toContain("OpenCode database not found")
     })
   })
 })

@@ -14,7 +14,7 @@ if (-not (Get-Command bun -ErrorAction SilentlyContinue)) {
 $bun = (Get-Command bun).Source
 
 New-Item -ItemType Directory -Force -Path $PluginDir | Out-Null
-$files = @("index.ts", "auto.ts", "core.ts", "cli.ts", "package.json", "bun.lock", "README.md", "LICENSE")
+$files = @("index.ts", "auto.ts", "core.ts", "cli.ts", "savings.ts", "package.json", "bun.lock", "README.md", "LICENSE")
 foreach ($file in $files) {
   Copy-Item (Join-Path $repo $file) (Join-Path $PluginDir $file) -Force
 }

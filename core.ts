@@ -12,10 +12,19 @@ export type RoutingMode = "pin" | "only" | "order" | "ignore" | "filters" | "aut
 export type DataCollection = "allow" | "deny"
 export type AutoStrategy = "balanced" | "price" | "speed"
 
-export const AUTO_DEFAULTS: Readonly<{ strategy: AutoStrategy; minUptime: number; minThroughput: number }> = {
+export const AUTO_DEFAULTS: Readonly<{
+  strategy: AutoStrategy
+  minUptime: number
+  minThroughput: number
+  cacheHitRate: number
+  outputShare: number
+}> = {
   strategy: "balanced",
   minUptime: 95,
   minThroughput: 30,
+  // Typical coding-agent token mix: 90% of input tokens are prompt-cache reads and 5% of all tokens are output.
+  cacheHitRate: 90,
+  outputShare: 5,
 }
 
 export interface Endpoint {
@@ -29,6 +38,7 @@ export interface Endpoint {
   promptPerMillion: number | null
   completionPerMillion: number | null
   cacheReadPerMillion: number | null
+  cacheWritePerMillion: number | null
   supportedParameters: string[]
   supportsTools: boolean
   supportsReasoning: boolean
@@ -82,17 +92,30 @@ export interface SelectionInput {
 
 export interface AutoCriteria {
   quantizations?: readonly string[]
+  /** Service tiers to exclude ("standard" matches non-tier endpoints, plus "flex", "priority", "ultrafast"). */
+  excludeServiceTiers?: readonly string[]
   strategy?: AutoStrategy
   /** Minimum 30m/1d/5m uptime percentage (0-100) when known. */
   minUptime?: number
   /** Minimum median output throughput in tokens/second when known. */
   minThroughput?: number
+  /** Share of input tokens served from prompt cache, in percent (0-100). Default 90. */
+  cacheHitRate?: number
+  /** Share of all billed tokens that are completion tokens, reasoning included, in percent (0-100). Default 5. */
+  outputShare?: number
 }
 
 export interface AutoScore {
   endpoint: Endpoint
+  /** Cache-aware weighted price per million tokens for the configured mix (USD/M). */
   rawPrice: number
   adjustedPrice: number
+  /** Raw prompt (uncached input) price in USD per million tokens. */
+  promptPrice: number
+  /** Raw prompt-cache-read price in USD per million tokens (falls back to prompt price when unknown). */
+  cacheReadPrice: number
+  /** Raw completion (output) price in USD per million tokens. */
+  completionPrice: number
   uptime: number | null
   uptimeFactor: number
   throughput: number | null
@@ -104,7 +127,10 @@ export interface AutoPick {
   strategy: AutoStrategy
   minUptime: number
   minThroughput: number
+  cacheHitRate: number
+  outputShare: number
   quantizations?: string[]
+  excludeServiceTiers?: string[]
   relaxed: string[]
   candidates: AutoScore[]
   poolSize: number
@@ -227,6 +253,7 @@ export function toEndpoint(raw: unknown, fallbackModelID: string): Endpoint | un
     promptPerMillion: pricePerMillion(pricing?.prompt),
     completionPerMillion: pricePerMillion(pricing?.completion),
     cacheReadPerMillion: pricePerMillion(pricing?.input_cache_read),
+    cacheWritePerMillion: pricePerMillion(pricing?.input_cache_write),
     supportedParameters: parameters,
     supportsTools: parameters.includes("tools") || parameters.includes("tool_choice"),
     supportsReasoning:
@@ -414,10 +441,15 @@ function normalizeAutoStrategy(value: unknown): AutoStrategy {
   return value === "price" || value === "speed" || value === "balanced" ? value : AUTO_DEFAULTS.strategy
 }
 
-function normalizeUptimeThreshold(value: unknown): number {
+function normalizePercent(value: unknown, fallback: number): number {
+  if (value === undefined || value === null || value === "") return fallback
   const numeric = typeof value === "number" ? value : Number(value)
-  if (!Number.isFinite(numeric)) return AUTO_DEFAULTS.minUptime
+  if (!Number.isFinite(numeric)) return fallback
   return Math.min(100, Math.max(0, numeric))
+}
+
+function normalizeUptimeThreshold(value: unknown): number {
+  return normalizePercent(value, AUTO_DEFAULTS.minUptime)
 }
 
 function normalizeThroughputThreshold(value: unknown): number {
@@ -439,16 +471,64 @@ function normalizeCriteriaQuantizations(value: unknown): string[] | undefined {
   return cleaned.length > 0 ? cleaned : undefined
 }
 
+function normalizeCriteriaServiceTiers(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const cleaned = [
+    ...new Set(
+      value
+        .filter((item): item is string => typeof item === "string")
+        .map((item) => item.trim().toLowerCase())
+        .filter(Boolean),
+    ),
+  ]
+  return cleaned.length > 0 ? cleaned : undefined
+}
+
+export interface AutoPriceMix {
+  /** Share of input tokens served from prompt cache, in percent (0-100). */
+  cacheHitRate?: number
+  /** Share of all billed tokens that are completion tokens, in percent (0-100). */
+  outputShare?: number
+}
+
+export interface AutoPriceWeights {
+  prompt: number
+  cacheRead: number
+  completion: number
+}
+
 /**
- * Scores an endpoint for auto-cheapest selection:
- *   blendedPrice = prompt + completion (USD per 1M tokens)
- *   uptimeFactor = clamp(uptime / 100, 0.01, 1)         (1 when uptime is unknown)
- *   speedFactor  = sqrt(clamp(throughput / 100, 0.05, 10)) (1 when throughput is unknown)
- *   adjustedPrice = blendedPrice / (uptimeFactor * speedFactor)   (lower is better)
+ * Converts the cache hit rate (share of input tokens read from prompt cache) and the output share (share of all
+ * billed tokens that are completion tokens) into token-mix weights summing to 1.
+ */
+export function autoPriceWeights(mix: AutoPriceMix = {}): AutoPriceWeights {
+  const cacheHitRate = normalizePercent(mix.cacheHitRate, AUTO_DEFAULTS.cacheHitRate) / 100
+  const outputShare = normalizePercent(mix.outputShare, AUTO_DEFAULTS.outputShare) / 100
+  const inputShare = 1 - outputShare
+  return {
+    prompt: inputShare * (1 - cacheHitRate),
+    cacheRead: inputShare * cacheHitRate,
+    completion: outputShare,
+  }
+}
+
+/**
+ * Scores an endpoint for auto-cheapest selection using the cache-aware weighted price:
+ *   weights       = autoPriceWeights({ cacheHitRate, outputShare })
+ *   rawPrice      = wPrompt * prompt + wCacheRead * cacheRead + wCompletion * completion   (USD per 1M tokens)
+ *   uptimeFactor  = clamp(uptime / 100, 0.01, 1)           (1 when uptime is unknown)
+ *   speedFactor   = sqrt(clamp(throughput / 100, 0.05, 10)) (1 when throughput is unknown)
+ *   adjustedPrice = rawPrice / (uptimeFactor * speedFactor)                              (lower is better)
+ * cacheRead falls back to the prompt price when the endpoint does not advertise a prompt-cache price.
  * 100 tok/s is the neutral throughput baseline; faster endpoints get a discount, slower ones a penalty.
  */
-export function scoreAutoEndpoint(endpoint: Endpoint): AutoScore {
-  const rawPrice = endpoint.promptPerMillion! + endpoint.completionPerMillion!
+export function scoreAutoEndpoint(endpoint: Endpoint, mix: AutoPriceMix = {}): AutoScore {
+  const weights = autoPriceWeights(mix)
+  const promptPrice = endpoint.promptPerMillion!
+  const completionPrice = endpoint.completionPerMillion!
+  const cacheReadPrice = endpoint.cacheReadPerMillion ?? promptPrice
+  const rawPrice =
+    weights.prompt * promptPrice + weights.cacheRead * cacheReadPrice + weights.completion * completionPrice
   const uptime = effectiveUptime(endpoint)
   const uptimeFactor = uptime === null ? 1 : Math.min(1, Math.max(0.01, uptime / 100))
   const throughput = endpoint.throughputP50
@@ -457,6 +537,9 @@ export function scoreAutoEndpoint(endpoint: Endpoint): AutoScore {
     endpoint,
     rawPrice,
     adjustedPrice: rawPrice / (uptimeFactor * throughputFactor),
+    promptPrice,
+    cacheReadPrice,
+    completionPrice,
     uptime,
     uptimeFactor,
     throughput,
@@ -479,7 +562,11 @@ export function selectAutoEndpoint(model: ModelEndpoints, criteria: SelectAutoOp
   const strategy = normalizeAutoStrategy(criteria.strategy)
   const minUptime = normalizeUptimeThreshold(criteria.minUptime)
   const minThroughput = normalizeThroughputThreshold(criteria.minThroughput)
+  const cacheHitRate = normalizePercent(criteria.cacheHitRate, AUTO_DEFAULTS.cacheHitRate)
+  const outputShare = normalizePercent(criteria.outputShare, AUTO_DEFAULTS.outputShare)
   const quantizations = normalizeCriteriaQuantizations(criteria.quantizations)
+  const excludeServiceTiers = normalizeCriteriaServiceTiers(criteria.excludeServiceTiers)
+  const mix: AutoPriceMix = { cacheHitRate, outputShare }
 
   let base = model.endpoints.filter(
     (endpoint) => endpoint.healthy && endpoint.promptPerMillion !== null && endpoint.completionPerMillion !== null,
@@ -487,6 +574,10 @@ export function selectAutoEndpoint(model: ModelEndpoints, criteria: SelectAutoOp
   if (quantizations) {
     const allowed = new Set(quantizations)
     base = base.filter((endpoint) => endpoint.quantization !== null && allowed.has(endpoint.quantization.toLowerCase()))
+  }
+  if (excludeServiceTiers) {
+    const excluded = new Set(excludeServiceTiers)
+    base = base.filter((endpoint) => !excluded.has((endpoint.serviceTier ?? "standard").toLowerCase()))
   }
   const healthyPricedCount = base.length
 
@@ -550,7 +641,7 @@ export function selectAutoEndpoint(model: ModelEndpoints, criteria: SelectAutoOp
     return b.uptime - a.uptime
   }
 
-  const candidates = eligible.map(scoreAutoEndpoint)
+  const candidates = eligible.map((endpoint) => scoreAutoEndpoint(endpoint, mix))
   candidates.sort((a, b) => {
     if (strategy === "price") {
       return (
@@ -584,7 +675,10 @@ export function selectAutoEndpoint(model: ModelEndpoints, criteria: SelectAutoOp
     strategy,
     minUptime,
     minThroughput,
+    cacheHitRate,
+    outputShare,
     ...(quantizations ? { quantizations } : {}),
+    ...(excludeServiceTiers ? { excludeServiceTiers } : {}),
     relaxed,
     candidates,
     poolSize: pool.length,
@@ -594,15 +688,18 @@ export function selectAutoEndpoint(model: ModelEndpoints, criteria: SelectAutoOp
 
 export function formatAutoPickInfo(pick: AutoPick): string {
   const top = pick.candidates[0]
-  const criteria = `strategy ${pick.strategy}; quantizations ${pick.quantizations?.length ? pick.quantizations.join(", ") : "any"}; uptime >= ${pick.minUptime}%; throughput >= ${pick.minThroughput} tok/s`
+  const weights = autoPriceWeights({ cacheHitRate: pick.cacheHitRate, outputShare: pick.outputShare })
+  const excluded = pick.excludeServiceTiers?.length ? `; excluded service tiers ${pick.excludeServiceTiers.join(", ")}` : ""
+  const criteria = `strategy ${pick.strategy}; quantizations ${pick.quantizations?.length ? pick.quantizations.join(", ") : "any"}; uptime >= ${pick.minUptime}%; throughput >= ${pick.minThroughput} tok/s; cache hit ${pick.cacheHitRate}%; output share ${pick.outputShare}%${excluded}`
   if (!top) return `Auto selection (${criteria}): no eligible endpoint.`
   const relaxed = pick.relaxed.length > 0 ? `; relaxed thresholds: ${pick.relaxed.join(", ")}` : ""
   const uptime = top.uptime === null ? "unknown" : formatUptime(top.uptime)
   const throughput = top.throughput === null ? "unknown" : `${formatThroughput(top.throughput)} tok/s`
   const latency = formatLatency(top.endpoint.latencyP50Ms)
+  const mix = `prompt ${(weights.prompt * 100).toFixed(1)}% × ${formatPrice(top.promptPrice)}/M + cache read ${(weights.cacheRead * 100).toFixed(1)}% × ${formatPrice(top.cacheReadPrice)}/M + output ${(weights.completion * 100).toFixed(1)}% × ${formatPrice(top.completionPrice)}/M`
   return [
     `Auto selection (${criteria}${relaxed})`,
-    `Score: adjusted $${top.adjustedPrice.toFixed(4)}/M = raw blended $${top.rawPrice.toFixed(4)}/M ÷ (uptime ${uptime} × speed ${throughput})${latency !== "-" ? `; latency ${latency}` : ""}`,
+    `Score: adjusted $${top.adjustedPrice.toFixed(4)}/M = weighted $${top.rawPrice.toFixed(4)}/M (${mix}) ÷ (uptime ${uptime} × speed ${throughput})${latency !== "-" ? `; latency ${latency}` : ""}`,
   ].join("\n")
 }
 
@@ -644,9 +741,12 @@ export function resolveConfigPath(explicit?: string): string {
 export interface Preferences {
   autoCheapest?: boolean
   autoQuantizations?: string[]
+  autoExcludeServiceTiers?: string[]
   autoStrategy?: AutoStrategy
   autoMinUptime?: number
   autoMinThroughput?: number
+  autoCacheHitRate?: number
+  autoOutputShare?: number
 }
 
 export function resolvePreferencesPath(configPath?: string): string {
@@ -666,6 +766,18 @@ function normalizeQuantizationList(value: unknown): string[] | undefined {
   return cleaned.length > 0 ? cleaned : undefined
 }
 
+function normalizeServiceTierList(value: unknown): string[] | undefined {
+  const cleaned = normalizeQuantizationList(value)
+  return cleaned ? [...new Set(cleaned.map((tier) => (tier === "default" || tier === "none" ? "standard" : tier)))] : undefined
+}
+
+function normalizePercentPreference(value: unknown): number | undefined {
+  if (value === undefined || value === null || value === "") return undefined
+  const numeric = Number(value)
+  if (!Number.isFinite(numeric)) return undefined
+  return Math.min(100, Math.max(0, numeric))
+}
+
 export function readPreferences(configPath?: string): Preferences {
   try {
     const file = resolvePreferencesPath(configPath)
@@ -674,12 +786,16 @@ export function readPreferences(configPath?: string): Preferences {
     const record = asRecord(JSON.parse(text))
     if (!record) return {}
     const autoQuantizations = normalizeQuantizationList(record.autoQuantizations)
+    const autoExcludeServiceTiers = normalizeServiceTierList(record.autoExcludeServiceTiers)
     const autoStrategy = record.autoStrategy === "price" || record.autoStrategy === "speed" || record.autoStrategy === "balanced"
       ? record.autoStrategy
       : undefined
+    const autoCacheHitRate = normalizePercentPreference(record.autoCacheHitRate)
+    const autoOutputShare = normalizePercentPreference(record.autoOutputShare)
     return {
       ...(typeof record.autoCheapest === "boolean" ? { autoCheapest: record.autoCheapest } : {}),
       ...(autoQuantizations ? { autoQuantizations } : {}),
+      ...(autoExcludeServiceTiers ? { autoExcludeServiceTiers } : {}),
       ...(autoStrategy ? { autoStrategy } : {}),
       ...(record.autoMinUptime !== undefined && Number.isFinite(Number(record.autoMinUptime))
         ? { autoMinUptime: Math.min(100, Math.max(0, Number(record.autoMinUptime))) }
@@ -687,6 +803,8 @@ export function readPreferences(configPath?: string): Preferences {
       ...(record.autoMinThroughput !== undefined && Number.isFinite(Number(record.autoMinThroughput))
         ? { autoMinThroughput: Math.max(0, Number(record.autoMinThroughput)) }
         : {}),
+      ...(autoCacheHitRate !== undefined ? { autoCacheHitRate } : {}),
+      ...(autoOutputShare !== undefined ? { autoOutputShare } : {}),
     }
   } catch {
     return {}
@@ -699,9 +817,13 @@ function writePreferences(preferences: Preferences, configPath?: string): void {
   if (typeof preferences.autoCheapest === "boolean") output.autoCheapest = preferences.autoCheapest
   const quantizations = normalizeQuantizationList(preferences.autoQuantizations)
   if (quantizations) output.autoQuantizations = quantizations
+  const excludeServiceTiers = normalizeServiceTierList(preferences.autoExcludeServiceTiers)
+  if (excludeServiceTiers) output.autoExcludeServiceTiers = excludeServiceTiers
   if (preferences.autoStrategy) output.autoStrategy = preferences.autoStrategy
   if (preferences.autoMinUptime !== undefined) output.autoMinUptime = preferences.autoMinUptime
   if (preferences.autoMinThroughput !== undefined) output.autoMinThroughput = preferences.autoMinThroughput
+  if (preferences.autoCacheHitRate !== undefined) output.autoCacheHitRate = preferences.autoCacheHitRate
+  if (preferences.autoOutputShare !== undefined) output.autoOutputShare = preferences.autoOutputShare
   mkdirSync(path.dirname(file), { recursive: true })
   writeFileSync(file, `${JSON.stringify(output, null, 2)}\n`, "utf8")
 }
@@ -716,13 +838,21 @@ export function setAutoCheapestEnabled(enabled: boolean, configPath?: string): v
 }
 
 /** Effective auto criteria from preferences, falling back to defaults. */
-export function autoCriteriaFromPreferences(configPath?: string): Required<Pick<AutoCriteria, "strategy" | "minUptime" | "minThroughput">> & { quantizations?: string[] } {
+export function autoCriteriaFromPreferences(
+  configPath?: string,
+): Required<Pick<AutoCriteria, "strategy" | "minUptime" | "minThroughput" | "cacheHitRate" | "outputShare">> & {
+  quantizations?: string[]
+  excludeServiceTiers?: string[]
+} {
   const prefs = readPreferences(configPath)
   return {
     strategy: prefs.autoStrategy ?? AUTO_DEFAULTS.strategy,
     minUptime: prefs.autoMinUptime ?? AUTO_DEFAULTS.minUptime,
     minThroughput: prefs.autoMinThroughput ?? AUTO_DEFAULTS.minThroughput,
+    cacheHitRate: prefs.autoCacheHitRate ?? AUTO_DEFAULTS.cacheHitRate,
+    outputShare: prefs.autoOutputShare ?? AUTO_DEFAULTS.outputShare,
     ...(prefs.autoQuantizations ? { quantizations: prefs.autoQuantizations } : {}),
+    ...(prefs.autoExcludeServiceTiers ? { excludeServiceTiers: prefs.autoExcludeServiceTiers } : {}),
   }
 }
 
@@ -731,9 +861,12 @@ export function updateAutoPreferences(
   next: {
     autoCheapest?: boolean
     autoQuantizations?: string[] | null
+    autoExcludeServiceTiers?: string[] | null
     autoStrategy?: AutoStrategy | null
     autoMinUptime?: number | null
     autoMinThroughput?: number | null
+    autoCacheHitRate?: number | null
+    autoOutputShare?: number | null
   },
   configPath?: string,
 ): void {
@@ -743,6 +876,10 @@ export function updateAutoPreferences(
     next.autoQuantizations === null
       ? undefined
       : normalizeQuantizationList(next.autoQuantizations) ?? current.autoQuantizations
+  const autoExcludeServiceTiers =
+    next.autoExcludeServiceTiers === null
+      ? undefined
+      : normalizeServiceTierList(next.autoExcludeServiceTiers) ?? current.autoExcludeServiceTiers
   const autoStrategy =
     next.autoStrategy === null
       ? undefined
@@ -759,7 +896,31 @@ export function updateAutoPreferences(
       : next.autoMinThroughput !== undefined
         ? normalizeThroughputThreshold(next.autoMinThroughput)
         : current.autoMinThroughput
-  writePreferences({ autoCheapest, autoQuantizations, autoStrategy, autoMinUptime, autoMinThroughput }, configPath)
+  const autoCacheHitRate =
+    next.autoCacheHitRate === null
+      ? undefined
+      : next.autoCacheHitRate !== undefined
+        ? normalizePercent(next.autoCacheHitRate, AUTO_DEFAULTS.cacheHitRate)
+        : current.autoCacheHitRate
+  const autoOutputShare =
+    next.autoOutputShare === null
+      ? undefined
+      : next.autoOutputShare !== undefined
+        ? normalizePercent(next.autoOutputShare, AUTO_DEFAULTS.outputShare)
+        : current.autoOutputShare
+  writePreferences(
+    {
+      autoCheapest,
+      autoQuantizations,
+      autoExcludeServiceTiers,
+      autoStrategy,
+      autoMinUptime,
+      autoMinThroughput,
+      autoCacheHitRate,
+      autoOutputShare,
+    },
+    configPath,
+  )
 }
 
 export function readConfig(explicit?: string): ConfigFile {
@@ -1257,7 +1418,11 @@ export async function selectCheapestProvider(
       options.quantizations && options.quantizations.length > 0
         ? ` matching quantizations: ${options.quantizations.join(", ")}`
         : ""
-    throw new Error(`No healthy endpoint with known pricing found for ${modelID}${quantNote}.`)
+    const tierNote =
+      options.excludeServiceTiers && options.excludeServiceTiers.length > 0
+        ? ` excluding service tiers: ${options.excludeServiceTiers.join(", ")}`
+        : ""
+    throw new Error(`No healthy endpoint with known pricing found for ${modelID}${quantNote}${tierNote}.`)
   }
   const routing = autoRouting(endpoint)
   const changed = JSON.stringify(previousRouting ?? null) !== JSON.stringify(routing)
@@ -1496,7 +1661,10 @@ export function formatListResult(result: ListResult): string {
   const shown = result.rows
   const lines: string[] = []
   const autoCriteria = result.autoCriteria
-  const autoRule = `strategy ${autoCriteria.strategy}; quantizations ${autoCriteria.quantizations?.length ? autoCriteria.quantizations.join(", ") : "any"}; uptime >= ${autoCriteria.minUptime}%; throughput >= ${autoCriteria.minThroughput} tok/s`
+  const tierRule = autoCriteria.excludeServiceTiers?.length
+    ? `; excluded service tiers ${autoCriteria.excludeServiceTiers.join(", ")}`
+    : ""
+  const autoRule = `strategy ${autoCriteria.strategy}; quantizations ${autoCriteria.quantizations?.length ? autoCriteria.quantizations.join(", ") : "any"}; uptime >= ${autoCriteria.minUptime}%; throughput >= ${autoCriteria.minThroughput} tok/s; cache hit ${autoCriteria.cacheHitRate}%; output share ${autoCriteria.outputShare}%${tierRule}`
   lines.push(`OpenRouter endpoints for ${result.model.modelID} — ${result.model.name}`)
   lines.push(
     `Auto-cheapest mode: ${result.autoEnabled ? `enabled (${autoRule}; applied to every request of every OpenRouter model)` : "disabled (manual selection)"}`,
