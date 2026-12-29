@@ -184,6 +184,29 @@ git clone https://github.com/Twyx22/opencode-openrouter-providers.git ~/opencode
 sh ~/opencode-openrouter-providers/scripts/install.sh
 ```
 
+The installer copies the runtime files to `${XDG_CONFIG_HOME:-~/.config}/opencode/plugins/openrouter-providers`, runs `bun install --production`, and writes a POSIX `openrouter-provider` wrapper (usable from bash, zsh and fish) to `${BUN_INSTALL:-~/.bun}/bin`.
+
+It also adds that directory to `PATH` for the shells in use:
+
+| Shell | File modified | How |
+| --- | --- | --- |
+| bash | `~/.bashrc` | marker block `# >>> openrouter-providers >>>` … `# <<< openrouter-providers <<<` (replaced on re-install, never duplicated) |
+| zsh | `${ZDOTDIR:-$HOME}/.zshrc` | same marker block |
+| fish | `${XDG_CONFIG_HOME:-~/.config}/fish/conf.d/openrouter-providers.fish` | auto-loaded fish snippet, `config.fish` is never edited |
+
+A shell is configured when it is your login shell (`$SHELL`), or when its config file/directory already exists (so zsh + fish users keep both working). Reload your shell after install (`source ~/.zshrc` or `exec fish`) and run `openrouter-provider --status`.
+
+```sh
+# Only configure specific shells (valid: bash, zsh, fish; "none" skips)
+OPENROUTER_PROVIDERS_SHELLS="zsh fish" sh scripts/install.sh
+
+# Do not touch any shell config; add PATH manually if needed
+sh scripts/install.sh --no-shell-config
+
+# Custom locations are respected: XDG_CONFIG_HOME, ZDOTDIR, BUN_INSTALL
+# Other overrides: OPENROUTER_PROVIDERS_PLUGIN_DIR, OPENROUTER_PROVIDERS_NO_SHELL_CONFIG=1
+```
+
 ### Manual installation
 
 Copy `index.ts`, `auto.ts`, `core.ts`, `cli.ts`, `savings.ts`, `package.json` and `bun.lock` into `~/.config/opencode/plugins/openrouter-providers/`, then run:
