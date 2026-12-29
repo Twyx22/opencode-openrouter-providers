@@ -1,0 +1,46 @@
+// Recommended setup: the plugin is auto-discovered from
+//   ~/.config/opencode/plugins/openrouter-providers/
+// (installed by scripts/install.ps1 or scripts/install.sh).
+//
+// Then you only need your model and OpenRouter endpoint in ~/.config/opencode/opencode.jsonc.
+// The plugin writes and maintains `settings.provider` for you automatically.
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "openrouter/deepseek/deepseek-v4.1-flash-1214",
+  "providers": {
+    "openrouter": {
+      "settings": {
+        "baseURL": "https://openrouter.ai/api/v1"
+      },
+      "models": {
+        "deepseek/deepseek-v4.1-flash-1214": {
+          "settings": {
+            "reasoning": {
+              "enabled": true
+            }
+            // provider routing is managed by the openrouter-providers plugin
+          }
+        }
+      }
+    }
+  }
+}
+
+// Optional: load the plugin from an explicit directory with options instead of auto-discovery
+// (do not use both at the same time). Remove the auto-discovered copy or point to a checkout:
+//
+// {
+//   "$schema": "https://opencode.ai/config.json",
+//   "plugins": [
+//     {
+//       "package": "/absolute/path/to/opencode-openrouter-providers",
+//       "options": {
+//         "autoCheapest": true,
+//         "autoRefreshMinutes": 10,
+//         "autoStrategy": "balanced",
+//         "autoMinUptime": 95,
+//         "autoMinThroughput": 30
+//       }
+//     }
+//   ]
+// }

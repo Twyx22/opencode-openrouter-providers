@@ -1,0 +1,9 @@
+{
+  "autoCheapest": true,
+  "autoQuantizations": [
+    "fp8"
+  ],
+  "autoStrategy": "balanced",
+  "autoMinUptime": 95,
+  "autoMinThroughput": 30
+}

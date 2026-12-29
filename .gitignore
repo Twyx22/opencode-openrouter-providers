@@ -1,0 +1,10 @@
+node_modules/
+.build/
+*.log
+.DS_Store
+Thumbs.db
+
+# Local machine state if the plugin is run directly from the repo root
+/openrouter-providers.json
+/opencode.jsonc
+/opencode.json
