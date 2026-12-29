@@ -188,10 +188,16 @@ function formatParseError(error: ParseError): string {
 
 export function normalizeModelID(input: string): string {
   let id = input.trim()
-  if (id.startsWith("openrouter/")) id = id.slice("openrouter/".length)
+  if (id.startsWith("openrouter/")) {
+    const rest = id.slice("openrouter/".length)
+    // OpenCode's qualified form is "openrouter/<author>/<slug>". Router models such as
+    // "openrouter/auto" and "openrouter/free" have "openrouter" as their author and must be kept as-is.
+    if (rest.includes("/")) id = rest
+  }
   const hash = id.indexOf("#")
   if (hash >= 0) id = id.slice(0, hash)
-  if (!id.includes("/") || /[\s]/.test(id)) {
+  const parts = id.split("/")
+  if (parts.length !== 2 || parts.some((part) => part.length === 0 || /\s/.test(part))) {
     throw new Error(
       `Invalid OpenRouter model ID "${input}". Expected "author/slug", for example "deepseek/deepseek-v4.1-flash-1214".`,
     )
@@ -822,6 +828,25 @@ export function configuredOpenRouterModels(json: unknown): string[] {
   return [...ids]
 }
 
+/**
+ * Models targeted by `--auto`: the explicitly listed model IDs when provided, otherwise every OpenRouter
+ * model configured in OpenCode (default model plus `providers.openrouter.models`).
+ */
+export function autoTargetModels(explicit: readonly string[] | undefined, configPath?: string): string[] {
+  const items = (explicit ?? []).map((item) => item.trim()).filter(Boolean)
+  if (items.length > 0) {
+    return [...new Set(items.map((item) => normalizeModelID(item)))]
+  }
+  const config = readConfig(configPath)
+  const configured = configuredOpenRouterModels(config.json)
+  if (configured.length === 0) {
+    throw new Error(
+      'No OpenRouter model specified and none is configured in OpenCode. Pass a model, for example "openrouter-provider --auto deepseek/deepseek-v4.1-flash-1214".',
+    )
+  }
+  return configured
+}
+
 export function getProviderRouting(json: unknown, modelID: string): Record<string, unknown> | undefined {
   const value = valueAt(json, ["providers", "openrouter", "models", modelID, "settings", "provider"])
   return asRecord(value)
@@ -1223,6 +1248,11 @@ export async function selectCheapestProvider(
   const pick = selectAutoEndpoint(model, options)
   const endpoint = pick.endpoint
   if (!endpoint) {
+    if (model.endpoints.length === 0) {
+      throw new Error(
+        `OpenRouter model "${modelID}" has no provider endpoints (router models such as "openrouter/auto" or "openrouter/free" choose their model per request and cannot be pinned). Choose a concrete model instead.`,
+      )
+    }
     const quantNote =
       options.quantizations && options.quantizations.length > 0
         ? ` matching quantizations: ${options.quantizations.join(", ")}`

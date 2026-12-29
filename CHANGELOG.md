@@ -2,6 +2,20 @@
 
 All notable changes to this project are documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- `openrouter-provider --auto` now accepts OpenRouter model IDs as positional arguments (`--auto author/model [other/model ...]`), as `--auto=<model>`, or through `-m/--model`, so auto-cheapest can be applied to a chosen model instead of only the default one.
+- Without a model, `--auto` applies to every OpenRouter model configured in OpenCode (default model plus `providers.openrouter.models`) and skips router-only models (`openrouter/auto`, `openrouter/free`) with a notice instead of failing.
+- End-to-end CLI tests with a local fake OpenRouter server (40 tests total).
+
+### Fixed
+
+- `normalizeModelID` is now idempotent and keeps OpenRouter router model IDs (`openrouter/auto`, `openrouter/free`, and the OpenCode-qualified `openrouter/openrouter/free` form) instead of rejecting them.
+- Router models without provider endpoints now produce a clear error message in the CLI and a single explicit skip log in the plugin.
+- `--status` and `--list` work when the configured default model is `openrouter/auto` or `openrouter/free`.
+
 ## [1.0.0] - 2026-12-28
 
 ### Added

@@ -3,6 +3,7 @@ import readline from "node:readline/promises"
 import {
   AUTO_DEFAULTS,
   autoCriteriaFromPreferences,
+  autoTargetModels,
   availableQuantizations,
   fetchModelEndpoints,
   formatAutoPickInfo,
@@ -83,7 +84,8 @@ Mode auto permanent (activé par défaut) :
   si aucun endpoint ne les respecte. Un échec HTTP du provider déclenche un basculement automatique.
 
 Usage :
-  openrouter-provider --auto [options]               Activer le mode auto permanent et l'appliquer maintenant
+  openrouter-provider --auto [modèles...] [options]  Activer le mode auto permanent et l'appliquer aux modèles indiqués
+                                                     (sans modèle : tous les modèles OpenRouter configurés dans OpenCode)
   openrouter-provider --manual                       Désactiver explicitement le mode auto (mode manuel)
   openrouter-provider --status [--json]              Afficher le mode, le routage actuel et les endpoints correspondants
   openrouter-provider --list [options]               Lister les endpoints disponibles
@@ -99,7 +101,9 @@ Usage :
   openrouter-provider --reset                        Revenir au routage automatique OpenRouter
 
 Options :
-  -m, --model <id>               Modèle OpenRouter (défaut : modèle OpenRouter par défaut de la config OpenCode)
+  -m, --model <id>               Modèle OpenRouter ciblé (défaut : modèle OpenRouter par défaut de la config OpenCode)
+                                 Avec --auto, les modèles peuvent aussi être passés en arguments :
+                                 --auto auteur/modele [autre-auteur/autre-modele ...] (ou --auto=auteur/modele)
   --allow-fallbacks              Autoriser OpenRouter à basculer vers un autre provider
   --no-fallbacks                 Interdire les fallbacks
   --quantizations fp8,fp16       Restreindre les quantifications (--auto ou sélections manuelles)
@@ -130,14 +134,19 @@ Raccourcis du sélecteur interactif (mode manuel) :
   r            routage automatique OpenRouter   Échap ou Ctrl+C  quitter
 
 Exemples :
-  openrouter-provider --auto                                # mode auto permanent (défaut)
-  openrouter-provider --auto --quantizations fp8            # meilleur endpoint fp8
+  openrouter-provider --auto                                # tous les modèles OpenRouter configurés dans OpenCode
+  openrouter-provider --auto deepseek/deepseek-v4.1-flash-1214
+  openrouter-provider --auto deepseek/deepseek-v4.1-flash-1214 openai/gpt-6-luna
+  openrouter-provider --auto -m deepseek/deepseek-v4.1-flash-1214 --quantizations fp8
   openrouter-provider --auto --strategy speed --min-uptime 99 --min-throughput 150
   openrouter-provider --auto --strategy price --min-uptime 95 --min-throughput 50
   openrouter-provider --manual                              # passer en mode manuel
   openrouter-provider --set morph/fp8                       # choix manuel (mode manuel requis)
   openrouter-provider --list --sort throughput --quantization fp8 --limit 15
 
+Sans modèle, --auto applique le mode auto à tous les modèles OpenRouter configurés dans OpenCode (modèle par
+défaut et providers.openrouter.models) et ignore les modèles routeurs sans endpoints (openrouter/auto,
+openrouter/free). Les critères (stratégie, seuils, quantifications) sont communs à tous les modèles.
 Le mode auto s'applique à absolument chaque requête de chaque modèle OpenRouter et bascule automatiquement
 vers le meilleur endpoint dès que les prix, la disponibilité ou le débit changent. Les commandes manuelles
 sont refusées tant que le mode auto est actif : faites --manual d'abord, puis --auto pour le réactiver.
@@ -262,6 +271,10 @@ function parseArgs(argv: string[]): CliOptions {
         break
       case "--auto":
         opts.auto = true
+        if (inline !== undefined) {
+          if (!inline.trim()) throw new CliError("Option --auto : modèle manquant après « = ».")
+          opts.positionals.push(inline)
+        }
         break
       case "--manual":
         opts.manual = true
@@ -341,7 +354,8 @@ function parseArgs(argv: string[]): CliOptions {
     opts.set = opts.positionals[0]!
     opts.positionals = []
   }
-  if (opts.positionals.length > 0) {
+  // With --auto, positional arguments are the OpenRouter model IDs to apply auto mode to.
+  if (opts.positionals.length > 0 && !opts.auto) {
     throw new CliError(`Argument inattendu : ${opts.positionals.join(" ")}. Utilisez --help pour l'aide.`)
   }
   const modes = [
@@ -1157,9 +1171,31 @@ function parseCliAutoCriteria(args: CliOptions): {
   return { quantizations, strategy, minUptime, minThroughput }
 }
 
+function autoFailureNote(modelID: string, error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error)
+  if (/has no provider endpoints/i.test(message)) {
+    return `Modèle ignoré : ${modelID} — routeur OpenRouter sans endpoints providers (openrouter/auto, openrouter/free) ; choisissez un modèle concret.`
+  }
+  return `Échec pour ${modelID} : ${message}`
+}
+
 async function runAuto(args: CliOptions, apiKey: string | undefined): Promise<number> {
   const criteria = parseCliAutoCriteria(args)
-  const result = await selectCheapestProvider({ model: args.model }, { apiKey, ...criteria })
+  const explicitModels = [...(args.model !== undefined ? [args.model] : []), ...args.positionals]
+  const models = autoTargetModels(explicitModels)
+  const results: SelectResult[] = []
+  const failures: Array<{ modelID: string; error: unknown }> = []
+  for (const model of models) {
+    try {
+      results.push(await selectCheapestProvider({ model }, { apiKey, ...criteria }))
+    } catch (error) {
+      failures.push({ modelID: model, error })
+    }
+  }
+  if (results.length === 0) {
+    const first = failures[0]
+    throw first ? first.error : new Error("Aucun modèle OpenRouter à configurer.")
+  }
   updateAutoPreferences({
     autoCheapest: true,
     autoQuantizations: criteria.quantizations ?? null,
@@ -1168,8 +1204,15 @@ async function runAuto(args: CliOptions, apiKey: string | undefined): Promise<nu
     autoMinThroughput: criteria.minThroughput,
   })
   console.log("Mode auto permanent actif : le meilleur endpoint est sélectionné et appliqué à chaque requête de chaque modèle.\n")
-  console.log(formatSelectResultFr(result))
-  return 0
+  results.forEach((result, index) => {
+    if (index > 0) console.log("")
+    console.log(formatSelectResultFr(result))
+  })
+  for (const failure of failures) {
+    console.error(autoFailureNote(failure.modelID, failure.error))
+  }
+  // Explicitly requested models are expected to work: report partial failures in the exit code.
+  return explicitModels.length > 0 && failures.length > 0 ? 1 : 0
 }
 
 async function runInteractive(args: CliOptions, apiKey: string | undefined): Promise<number> {

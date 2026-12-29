@@ -39,6 +39,7 @@ No more manual provider pinning: on each model request the plugin refreshes Open
 - **Request-level guarantee** — applies the provider as a native request option in the `context`, `compaction`, `generate` and `title` hooks, and rewrites the final JSON body in `http.request` as a safety net.
 - **Automatic failover** — a provider HTTP failure (`404`, `408`, `429`, `5xx`) temporarily excludes the failed endpoint and immediately selects the next best one.
 - **OpenCode tools** — `openrouter_auto`, `openrouter_list`, `openrouter_select`, `openrouter_reset` in the Code Mode `openrouter` namespace.
+- **Model-targeted CLI** — `openrouter-provider --auto` applies to every OpenRouter model configured in OpenCode, or only to the model(s) you pass: `openrouter-provider --auto deepseek/deepseek-v4.1-flash-1214 [other/model ...]`.
 - **Interactive CLI** — full-screen provider picker plus non-interactive commands.
 
 ## How auto-cheapest works
@@ -194,11 +195,18 @@ Utilise openrouter_list avec limit=5 et indique-moi le provider actuellement sé
 ## CLI usage
 
 ```powershell
-# Auto-cheapest is enabled by default; re-apply explicitly now with current criteria
+# Auto-cheapest is enabled by default; apply it now to every OpenRouter model configured in OpenCode
+# (default model + providers.openrouter.models; router-only models like openrouter/auto and openrouter/free are skipped)
 openrouter-provider --auto
 
+# Or target specific model(s): positional arguments, --auto=<model>, or -m/--model
+openrouter-provider --auto deepseek/deepseek-v4.1-flash-1214
+openrouter-provider --auto deepseek/deepseek-v4.1-flash-1214 openai/gpt-6-luna
+openrouter-provider --auto=openai/gpt-6-luna
+openrouter-provider --auto -m deepseek/deepseek-v4.1-flash-1214
+
 # Only consider FP8 endpoints
-openrouter-provider --auto --quantizations fp8
+openrouter-provider --auto deepseek/deepseek-v4.1-flash-1214 --quantizations fp8
 
 # Speed-first, only providers with >= 99% uptime and >= 150 tok/s
 openrouter-provider --auto --strategy speed --min-uptime 99 --min-throughput 150
@@ -293,6 +301,8 @@ Stored at `~/.config/opencode/openrouter-providers.json` (same directory as the 
 
 `--auto` / `openrouter_auto` persist the effective criteria they used. `--manual` only sets `autoCheapest: false` and keeps the rest.
 
+Auto criteria are shared by all models. Passing model IDs to `--auto` only chooses which model(s) the selection is applied to immediately (the routing written to `opencode.jsonc`); once auto mode is active, the plugin enforces the same criteria on every OpenRouter request, including models that were not listed.
+
 ## Environment variables
 
 | Variable | Description |
@@ -313,7 +323,7 @@ Plugin options (when loaded explicitly with `{ "package": "/path/to/plugin", "op
 
 | Option | Description |
 | --- | --- |
-| `--auto` | Enable permanent auto-cheapest and apply it now. Accepts `--quantizations`, `--strategy`, `--min-uptime`, `--min-throughput`. |
+| `--auto [models...]` | Enable permanent auto-cheapest and apply it now to the listed model(s) (positional arguments or `--auto=<model>`). With no model, applies to every OpenRouter model configured in OpenCode and skips router-only models (`openrouter/auto`, `openrouter/free`) with a notice. Accepts `--quantizations`, `--strategy`, `--min-uptime`, `--min-throughput`. |
 | `--manual` | Switch to manual mode (keeps current routing). Required before manual selection commands. |
 | `--status [--json]` | Show auto mode, effective criteria, current routing and matching endpoints. |
 | `--list` | List endpoints. Options: `--sort <price\|throughput\|latency\|uptime\|context\|name>`, `--quantization <q>`, `--search <text>`, `--tools`, `--min-context <tokens>`, `--all`, `--limit <n>`, `--json`. |
@@ -323,7 +333,7 @@ Plugin options (when loaded explicitly with `{ "package": "/path/to/plugin", "op
 | `--ignore a,b` | Manual: exclude endpoints/providers. |
 | `--filters` | Manual: filters only (`--quantizations`, `--sort`, `--max-price-prompt`, `--max-price-completion`, `--data-collection`, `--zdr`, `--require-parameters`, `--allow-fallbacks`). |
 | `--reset` | Manual: clear routing for the model (OpenRouter automatic routing). |
-| `-m, --model <id>` | OpenRouter model ID; defaults to the configured OpenRouter default model. |
+| `-m, --model <id>` | OpenRouter model ID; defaults to the configured OpenRouter default model. With `--auto`, can be combined with positional model IDs. |
 | `--simple` | Numbered interactive selector instead of the full-screen picker. |
 | `--json` | JSON output for `--list`, `--status` and manual selections. |
 | `-h, --help` | Help. |
@@ -367,17 +377,18 @@ While manual mode is active (`autoCheapest: false`), no auto hooks override requ
 
 ```sh
 bun install
-bun test            # 31 tests, no network required (fake fetch + temp dirs)
+bun test            # 40 tests, no network required (fake fetch + local fake server + temp dirs)
 bun run typecheck   # tsc --noEmit (TypeScript + Bun types, @opencode/plugin shim)
 bun run build       # bundles index.ts (external @opencode/plugin) and cli.ts into .build/
 bun run check       # bun test && bun run typecheck && bun run build
 ```
 
-Tests use a fake `fetch` implementation and temp directories, so they never call OpenRouter or modify your real OpenCode configuration.
+Tests use a fake `fetch` implementation, a local fake OpenRouter HTTP server for the CLI end-to-end tests, and temp directories, so they never call OpenRouter or modify your real OpenCode configuration.
 
 ## Limitations and notes
 
 - **OpenRouter models only**: hooks are scoped to `providerID: "openrouter"`. Other providers are not touched.
+- **Router models have no provider catalog**: `openrouter/auto` (Auto Router) and `openrouter/free` (Free Models Router) return zero endpoints from the endpoints API, so auto-cheapest cannot pin them. `--auto` skips them with a notice and their requests keep OpenRouter's default routing; auto mode still applies to every concrete model.
 - **Cheapest healthy by your criteria** is pinned (`only: [tag]`, `allow_fallbacks: false`). If OpenRouter's metadata is stale and the pinned endpoint fails, `http.response` triggers a 2-minute failover to the next best endpoint on the next attempt.
 - **Unknown metrics are neutral**: endpoints without uptime/throughput (e.g. no API key) still compete on price; configure `OPENROUTER_API_KEY` for full scoring.
 - **`zdr`, `data_collection`, `require_parameters`** are not exposed by the public endpoints catalog; manual filtering marks them as unverified. Auto mode does not apply them (the request override neutralizes them).

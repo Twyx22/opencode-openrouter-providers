@@ -5,6 +5,7 @@ import path from "node:path"
 import {
   autoRequestOverride,
   autoRouting,
+  autoTargetModels,
   buildRouting,
   configuredOpenRouterModels,
   defaultModelFromConfig,
@@ -43,6 +44,68 @@ describe("normalizeModelID", () => {
     expect(normalizeModelID(`  ${MODEL_ID}  `)).toBe(MODEL_ID)
     expect(() => normalizeModelID("not-a-model")).toThrow(/Invalid OpenRouter model ID/)
     expect(() => normalizeModelID("author/model with space")).toThrow(/Invalid OpenRouter model ID/)
+    expect(() => normalizeModelID("openrouter/")).toThrow(/Invalid OpenRouter model ID/)
+  })
+
+  test("keeps router model IDs, handles the qualified form and is idempotent", () => {
+    expect(normalizeModelID("openrouter/auto")).toBe("openrouter/auto")
+    expect(normalizeModelID("openrouter/free")).toBe("openrouter/free")
+    expect(normalizeModelID("openrouter/openrouter/auto#high")).toBe("openrouter/auto")
+    expect(normalizeModelID("openrouter/openrouter/free")).toBe("openrouter/free")
+    for (const input of [
+      "openrouter/deepseek/deepseek-v4.1-flash-1214#high",
+      "openrouter/openrouter/free",
+      "openrouter/auto",
+      MODEL_ID,
+    ]) {
+      const once = normalizeModelID(input)
+      expect(normalizeModelID(once)).toBe(once)
+    }
+  })
+})
+
+describe("autoTargetModels", () => {
+  test("uses explicit normalized and deduplicated models, otherwise every configured OpenRouter model", () => {
+    withTempDir((dir) => {
+      const configPath = path.join(dir, "opencode.jsonc")
+      writeFileSync(
+        configPath,
+        `{
+  "model": "openrouter/openrouter/free",
+  "providers": {
+    "openrouter": {
+      "models": {
+        "openai/gpt-6-luna": { "settings": {} },
+        "${MODEL_ID}": { "settings": {} }
+      }
+    }
+  }
+}
+`,
+        "utf8",
+      )
+      expect(
+        autoTargetModels(["openrouter/deepseek/deepseek-v4.1-flash-1214", MODEL_ID, " "], configPath),
+      ).toEqual([MODEL_ID])
+      expect(autoTargetModels(["openrouter/auto", "openrouter/free"], configPath)).toEqual([
+        "openrouter/auto",
+        "openrouter/free",
+      ])
+      expect(autoTargetModels(undefined, configPath)).toEqual([
+        "openrouter/free",
+        "openai/gpt-6-luna",
+        MODEL_ID,
+      ])
+      expect(autoTargetModels([], configPath)).toEqual(["openrouter/free", "openai/gpt-6-luna", MODEL_ID])
+    })
+  })
+
+  test("throws when no model is given and none is configured for OpenRouter", () => {
+    withTempDir((dir) => {
+      const configPath = path.join(dir, "opencode.jsonc")
+      writeFileSync(configPath, `{ "model": "anthropic/claude-sonnet-4" }`, "utf8")
+      expect(() => autoTargetModels(undefined, configPath)).toThrow(/No OpenRouter model specified/)
+    })
   })
 })
 

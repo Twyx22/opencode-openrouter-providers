@@ -278,6 +278,23 @@ describe("selectCheapestProvider", () => {
     })
   })
 
+  test("explains why router models without provider endpoints cannot be pinned", async () => {
+    await withTempDir(async (dir) => {
+      const configPath = writeBaseConfig(dir)
+      const emptyFetch = (async () =>
+        new Response(
+          JSON.stringify({ data: { id: "openrouter/free", name: "Free Models Router", endpoints: [] } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        )) as unknown as typeof fetch
+      await expect(
+        selectCheapestProvider({ model: "openrouter/free" }, { configPath, fetchImpl: emptyFetch }),
+      ).rejects.toThrow(/has no provider endpoints/)
+      await expect(
+        selectCheapestProvider({ model: "openrouter/openrouter/free" }, { configPath, fetchImpl: emptyFetch }),
+      ).rejects.toThrow(/has no provider endpoints/)
+    })
+  })
+
   test("uses prefetched endpoints without fetching and errors when no model can be resolved", async () => {
     await withTempDir(async (dir) => {
       const configPath = writeBaseConfig(dir)

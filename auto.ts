@@ -267,9 +267,11 @@ export class AutoCheapestService {
     const pick = selectAutoEndpoint(model, { ...criteria, excludeTags: failedTags })
     if (!pick.endpoint) {
       throw new Error(
-        criteria.quantizations?.length
-          ? `no healthy endpoint with known pricing and quantization ${criteria.quantizations.join("/")}`
-          : "no healthy endpoint with known prompt/completion pricing",
+        model.endpoints.length === 0
+          ? "router model without provider endpoints (openrouter/auto, openrouter/free); skipping"
+          : criteria.quantizations?.length
+            ? `no healthy endpoint with known pricing and quantization ${criteria.quantizations.join("/")}`
+            : "no healthy endpoint with known prompt/completion pricing",
       )
     }
     const entry: CacheEntry = {
