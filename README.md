@@ -35,7 +35,7 @@ No more manual provider pinning: on each model request the plugin refreshes Open
 - **Permanent auto-cheapest on every request, every OpenRouter model** — no per-model setup; any model resolved by a session, subagent, title generation, compaction or generation request is handled.
 - **Cache-aware price + availability + throughput scoring** — weighted price uses uncached prompt price, **prompt-cache read price** and completion price according to your assumed token mix (`--cache-hit-rate`, `--output-share`), then applies uptime and throughput factors on healthy endpoints (`status: 0`).
 - **Three strategies** — `balanced` (default), `price` and `speed`, plus configurable `minUptime` and `minThroughput` thresholds with automatic relaxation if nothing meets them, and service-tier exclusion (`--exclude-service-tiers flex`).
-- **Live refresh on every model request** — OpenRouter's `/models/{author}/{slug}/endpoints` catalog is re-read when a model is resolved, so the selection follows real price, uptime and throughput changes.
+- **Live refresh on every OpenRouter request** — at the start of every model call (`context`, `compaction`, `generate` and `title` hooks) the plugin force-refreshes OpenRouter's `/models/{author}/{slug}/endpoints` catalog and recomputes the winner, even if the previous request happened less than a second ago; the `http.request` hook of that same call reuses the fresh selection, so the routing always follows real price, uptime and throughput changes.
 - **Config sync** — writes `providers.openrouter.models.<model>.settings.provider` to `~/.config/opencode/opencode.jsonc` (or `opencode.json`) as `{ "only": ["<tag>"], "allow_fallbacks": false }`, preserving JSONC comments and other settings such as `reasoning`.
 - **Request-level guarantee** — applies the provider as a native request option in the `context`, `compaction`, `generate` and `title` hooks, and rewrites the final JSON body in `http.request` as a safety net.
 - **Automatic failover** — a provider HTTP failure (`404`, `408`, `429`, `5xx`) temporarily excludes the failed endpoint and immediately selects the next best one.
@@ -48,7 +48,7 @@ No more manual provider pinning: on each model request the plugin refreshes Open
 
 ### 1. Endpoint catalog
 
-On each model resolution (and at least once per second otherwise), the plugin calls:
+At the start of every model request (and at least once per second as a fallback in the HTTP hooks), the plugin calls:
 
 ```http
 GET https://openrouter.ai/api/v1/models/{author}/{slug}/endpoints
@@ -114,9 +114,8 @@ Strategies:
 
 ### 4. Applying and enforcing
 
-- `experimental.model.resolve` (scoped to `providerID: "openrouter"`) calls `ensureApplied(modelID, { force: true })`: fresh catalog fetch, selection, config write if the winner changed.
-- `context`, `compaction`, `generate` and `title` hooks set `event.options.provider` to a complete override pinning the selected endpoint.
-- `http.request` parses the final JSON body and rewrites `body.provider` with the same override for every OpenRouter request. This neutralizes any stale manual filters that might still be merged from older config. The override is:
+- Every model call goes through exactly one of `context` (agent loop, including tool continuations), `compaction`, `generate` or `title` (all scoped to `providerID: "openrouter"`). Each hook calls `providerOverride(modelID, { force: true })`: forced live catalog fetch, fresh selection, config write if the winner changed, then sets `event.options.provider` to a complete override pinning the selected endpoint. This is a real refresh per OpenRouter request, not a TTL cache.
+- `http.request` parses the final JSON body and rewrites `body.provider` with the selection just refreshed by the request hook (reused within a 1-second freshness window, no extra API call). If the cache is missing — e.g. after an HTTP failure triggered failover — or older than that window, it refreshes before rewriting. This neutralizes any stale manual filters that might still be merged from older config. The override is:
 
 ```json
 {
@@ -136,7 +135,8 @@ Strategies:
 - `config.updated` triggers a debounced reconciliation, so manual edits to the routing in `opencode.jsonc` are restored to the automatic selection when auto mode is enabled.
 - A periodic timer (10 minutes by default) force-refreshes every tracked/configured OpenRouter model.
 - On startup, the default OpenRouter model and every model listed under `providers.openrouter.models` are reconciled.
-- **Any model picked later in OpenCode is handled on first use**: when you switch a session to an OpenRouter model that is not in the config yet, `experimental.model.resolve` fires for that model, the plugin applies the stored preferences, writes its `settings.provider` routing and enforces it on that request and every following one. You never need to run the CLI again for a new model.
+- **Any model picked later in OpenCode is handled on first use**: when you switch a session to an OpenRouter model that is not in the config yet, the next model request (`context`, `compaction`, `generate` or `title` hook) force-refreshes that model's catalog, applies the stored preferences, writes its `settings.provider` routing and enforces it on that request and every following one. You never need to run the CLI again for a new model.
+- Note: `experimental.model.resolve` is intentionally not used for refresh anymore — it is experimental, and refreshing in the four request hooks guarantees one live refresh per OpenRouter request without double-fetching.
 
 Config written for a selected model:
 
@@ -468,8 +468,8 @@ While manual mode is active (`autoCheapest: false`), no auto hooks override requ
 
 | Path | Role |
 | --- | --- |
-| `index.ts` | OpenCode plugin entry (`Plugin.define`): tools, hooks (`experimental.model.resolve`, `context`, `compaction`, `generate`, `title`, `http.request`, `http.response`), `config.updated` subscription. |
-| `auto.ts` | `AutoCheapestService`: criteria resolution, live refresh, cache, config sync, failover, periodic refresh, startup reconciliation. |
+| `index.ts` | OpenCode plugin entry (`Plugin.define`): tools, hooks (`context`, `compaction`, `generate`, `title`, `http.request`, `http.response`), `config.updated` subscription. |
+| `auto.ts` | `AutoCheapestService`: criteria resolution, forced live refresh per request, cache/freshness window, config sync, failover, periodic refresh, startup reconciliation. |
 | `core.ts` | Shared logic: OpenRouter API client, cache-aware scoring (`autoPriceWeights`, `selectAutoEndpoint`, `scoreAutoEndpoint`), routing builder/validator, JSONC config editing, preferences, formatting. |
 | `savings.ts` | Savings report: reads OpenCode's local `opencode.db` usage (`session_message`), fetches OpenRouter catalog/endpoint prices and compares actual cost to reference baselines. |
 | `cli.ts` | `openrouter-provider` CLI: interactive picker, non-interactive commands, status/list/savings. |
@@ -483,7 +483,7 @@ While manual mode is active (`autoCheapest: false`), no auto hooks override requ
 
 ```sh
 bun install
-bun test            # 56 tests, no network required (fake fetch + fake server + temp SQLite DBs)
+bun test            # 57 tests, no network required (fake fetch + fake server + temp SQLite DBs)
 bun run typecheck   # tsc --noEmit (TypeScript + Bun types, @opencode/plugin shim)
 bun run build       # bundles index.ts (external @opencode/plugin) and cli.ts into .build/
 bun run check       # bun test && bun run typecheck && bun run build

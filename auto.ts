@@ -372,21 +372,23 @@ export class AutoCheapestService {
     return this.ensureApplied(modelID, { force: true })
   }
 
-  /** Per-request override for the context/request hooks, applied immediately to the outgoing request. */
-  async providerOverride(modelIDInput: string): Promise<Record<string, unknown> | undefined> {
+  /**
+   * Per-request override applied immediately to the outgoing request.
+   * With `force: true` (used at the start of every model request in the context/compaction/generate/title hooks) the
+   * OpenRouter endpoint catalog is re-fetched and the selection is recomputed even if the cache is younger than
+   * REQUEST_FRESHNESS_MS. Without it, the selection refreshed by the current request is reused; a missing cache
+   * (e.g. after an HTTP failure invalidated it for failover) triggers a fresh selection anyway.
+   */
+  async providerOverride(
+    modelIDInput: string,
+    options: { force?: boolean } = {},
+  ): Promise<Record<string, unknown> | undefined> {
     if (this.stopped || !this.isEnabled()) return undefined
-    const state = await this.ensureApplied(modelIDInput, { maxAgeMs: REQUEST_FRESHNESS_MS })
+    const state = await this.ensureApplied(
+      modelIDInput,
+      options.force ? { force: true } : { maxAgeMs: REQUEST_FRESHNESS_MS },
+    )
     return state ? autoRequestOverride(state.endpoint) : undefined
-  }
-
-  /** Called by experimental.model.resolve: refreshes live data and applies the selection for the resolved model. */
-  async onModelResolved(modelIDInput: string): Promise<void> {
-    if (this.stopped || !this.isEnabled()) return
-    try {
-      await this.ensureApplied(modelIDInput, { force: true })
-    } catch (error) {
-      this.reportError(modelIDInput, error)
-    }
   }
 
   /** Returns the selected endpoint for a model without requiring it to be resolved elsewhere. */

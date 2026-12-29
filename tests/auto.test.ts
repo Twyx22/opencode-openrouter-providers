@@ -73,7 +73,7 @@ describe("AutoCheapestService", () => {
         excludeServiceTiers: undefined,
       })
 
-      await service.onModelResolved(MODEL_ID)
+      await service.providerOverride(MODEL_ID, { force: true })
       expect(calls).toHaveLength(1)
       expect(calls[0]!.url).toBe(`https://openrouter.ai/api/v1/models/${MODEL_ID}/endpoints`)
       expect(calls[0]!.headers.get("authorization")).toBe("Bearer test-key")
@@ -96,11 +96,11 @@ describe("AutoCheapestService", () => {
       })
       expect(calls).toHaveLength(1) // fresh cache reused within the request freshness window
 
-      await service.onModelResolved(MODEL_ID)
+      await service.providerOverride(MODEL_ID, { force: true })
       expect(calls).toHaveLength(2) // each resolved model request refreshes live OpenRouter data
 
       updateAutoPreferences({ autoQuantizations: ["bf16"] }, configPath)
-      await service.onModelResolved(MODEL_ID)
+      await service.providerOverride(MODEL_ID, { force: true })
       parsed = readConfig(configPath)
       expect(getProviderRouting(parsed.json, MODEL_ID)).toEqual({ only: ["cheap-good"], allow_fallbacks: false })
 
@@ -126,13 +126,13 @@ describe("AutoCheapestService", () => {
       expect(balanced?.endpoint.tag).toBe("mid-good")
 
       service.reportFailure(MODEL_ID, 500)
-      await service.onModelResolved(MODEL_ID)
+      await service.providerOverride(MODEL_ID, { force: true })
       parsed = readConfig(configPath)
       expect(getProviderRouting(parsed.json, MODEL_ID)).toEqual({ only: ["cheap-good"], allow_fallbacks: false })
       expect(logs.some((line) => line.includes("failover") && line.includes("mid-good"))).toBe(true)
 
       service.reportFailure(MODEL_ID, 404)
-      await service.onModelResolved(MODEL_ID)
+      await service.providerOverride(MODEL_ID, { force: true })
       expect(getProviderRouting(readConfig(configPath).json, MODEL_ID)).toEqual({
         only: ["fast-expensive"],
         allow_fallbacks: false,
@@ -141,7 +141,7 @@ describe("AutoCheapestService", () => {
       setAutoCheapestEnabled(false, configPath)
       expect(service.isEnabled()).toBe(false)
       expect(await service.providerOverride(MODEL_ID)).toBeUndefined()
-      await service.onModelResolved(MODEL_ID)
+      await service.providerOverride(MODEL_ID, { force: true })
       expect(getProviderRouting(readConfig(configPath).json, MODEL_ID)).toEqual({
         only: ["fast-expensive"],
         allow_fallbacks: false,
@@ -151,6 +151,31 @@ describe("AutoCheapestService", () => {
       expect(service.isEnabled()).toBe(true)
       service.stop()
       expect(await service.providerOverride(MODEL_ID)).toBeUndefined()
+    })
+  })
+
+  test("refreshes the endpoint catalog on every request (forced providerOverride), then reuses it within that request", async () => {
+    await withTempDir(async (dir) => {
+      const configPath = writeBaseConfig(dir)
+      const calls: Array<{ url: string; headers: Headers }> = []
+      const service = new AutoCheapestService({
+        configPath,
+        fetchImpl: fakeFetch(rawPayload(), calls),
+        resolveApiKey: async () => "test-key",
+        settings: { hardEnabled: true, refreshMinutes: 10 },
+        log: () => {},
+      })
+      // Three consecutive model requests (context/compaction/generate/title hooks) -> three live refreshes,
+      // even though they happen within the same second.
+      await service.providerOverride(MODEL_ID, { force: true })
+      await service.providerOverride(MODEL_ID, { force: true })
+      await service.providerOverride(MODEL_ID, { force: true })
+      expect(calls).toHaveLength(3)
+      // The http.request hook of the same request reuses the just-refreshed selection.
+      const override = await service.providerOverride(MODEL_ID)
+      expect(override?.only).toEqual(["mid-good"])
+      expect(calls).toHaveLength(3)
+      service.stop()
     })
   })
 
@@ -170,7 +195,8 @@ describe("AutoCheapestService", () => {
       })
       // Model not present anywhere in opencode.jsonc before the user picks it in OpenCode.
       const picked = "z-ai/glm-5.3-flash"
-      await service.onModelResolved(picked)
+      const forced = await service.providerOverride(picked, { force: true })
+      expect(forced?.only).toEqual(["mid-good"])
       expect(service.criteria()).toMatchObject({
         cacheHitRate: 95,
         outputShare: 2,
@@ -194,7 +220,7 @@ describe("AutoCheapestService", () => {
         settings: { hardEnabled: true, refreshMinutes: 10 },
         log: () => {},
       })
-      await service.onModelResolved(MODEL_ID)
+      await service.providerOverride(MODEL_ID, { force: true })
       const config = readConfig(configPath)
       writeProviderRouting(config, MODEL_ID, { only: ["fast-expensive"], allow_fallbacks: false })
       expect(getProviderRouting(readConfig(configPath).json, MODEL_ID)).toEqual({

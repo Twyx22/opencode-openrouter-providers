@@ -670,22 +670,15 @@ export default Plugin.define({
 
     if (autoSettings.hardEnabled === false) return
 
-    await ctx.session.hook(
-      "experimental.model.resolve",
-      async (event) => {
-        if (event.model.providerID !== "openrouter") return
-        await auto.onModelResolved(event.model.id)
-      },
-      { providerID: "openrouter" },
-    )
-
+    // Every model call goes through exactly one of these hooks (primary agent loop, compaction, transient
+    // generate, title). Force-refresh the live catalog here so each OpenRouter request is routed with fresh data.
     const attachRequestHook = async (name: "context" | "compaction" | "generate" | "title") => {
       await ctx.session.hook(
         name,
         async (event) => {
           if (event.model.providerID !== "openrouter") return
           try {
-            const override = await auto.providerOverride(event.model.id)
+            const override = await auto.providerOverride(event.model.id, { force: true })
             if (override) event.options.provider = override
           } catch (error) {
             auto.reportError(event.model.id, error)
@@ -700,6 +693,8 @@ export default Plugin.define({
     await attachRequestHook("title")
 
     // Final safety net: rewrite the provider field in the outgoing JSON body for every OpenRouter request.
+    // It reuses the selection just refreshed by the request hook above; if the cache is missing (HTTP failover) or
+    // older than the freshness window, providerOverride refreshes before rewriting.
     await ctx.session.hook(
       "http.request",
       async (event) => {
